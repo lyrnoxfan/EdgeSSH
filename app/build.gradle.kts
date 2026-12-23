@@ -1,12 +1,13 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
 android {
     namespace = "com.lyrnox.edgessh"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "com.lyrnox.edgessh"
@@ -53,6 +54,7 @@ dependencies {
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.core)
+    implementation("androidx.compose.material:material-icons-extended")
     implementation(libs.androidx.ui)
     implementation(libs.androidx.ui.tooling.preview)
     debugImplementation("androidx.compose.ui:ui-tooling")
@@ -62,6 +64,8 @@ dependencies {
 
     // SSH/SFTP (Apache-2.0)
     implementation(libs.sshj)
+    // sshj declares this as runtime-only; the Application uses its provider class directly.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.84")
 
     // Terminal emulation + view, Termux libraries via JitPack (Apache-2.0)
     implementation(libs.termux.terminal.view)

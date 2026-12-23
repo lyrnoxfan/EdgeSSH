@@ -51,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -128,7 +129,7 @@ private fun openWithExternalApp(context: Context, file: File): Boolean {
 }
 
 /** 未确认的指纹信息。 */
-private data class FpPrompt(
+data class FpPrompt(
     val hostname: String,
     val port: Int,
     val sha256: String,

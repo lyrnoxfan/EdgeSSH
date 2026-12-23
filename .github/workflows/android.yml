@@ -19,10 +19,10 @@ jobs:
           java-version: 17
           cache: gradle
 
-      - name: Install Android SDK packages
-        run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-37.2 build-tools;36.0.0'
 
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace

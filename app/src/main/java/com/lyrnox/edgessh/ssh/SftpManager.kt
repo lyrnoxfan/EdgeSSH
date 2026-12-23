@@ -81,7 +81,7 @@ class SftpManager(private val conn: SshConnection) {
     }
 
     /** 删除：文件直接 rm；目录先递归删内容再 rmdir。 */
-    suspend fun delete(entry: Entry) = withContext(Dispatchers.IO) {
+    suspend fun delete(entry: Entry): Unit = withContext(Dispatchers.IO) {
         val c = client()
         if (entry.isDir) {
             c.ls(entry.path)

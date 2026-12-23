@@ -82,7 +82,7 @@ class HostListViewModel(app: Application) : AndroidViewModel(app) {
         reload()
     }
 
-    fun setQuery(q: String) {
+    fun updateQuery(q: String) {
         query = q
     }
 
@@ -164,7 +164,7 @@ fun HostListScreen(nav: NavController) {
         ) {
             OutlinedTextField(
                 value = vm.query,
-                onValueChange = vm::setQuery,
+                onValueChange = vm::updateQuery,
                 label = { Text("搜索主机") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 singleLine = true,

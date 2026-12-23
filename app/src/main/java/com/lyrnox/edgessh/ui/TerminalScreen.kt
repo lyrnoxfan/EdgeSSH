@@ -157,15 +157,14 @@ class TerminalViewModel(app: Application, private val hostId: String) : AndroidV
         /** 返回 null 表示用默认块状光标（库内会回退到 DEFAULT_TERMINAL_CURSOR_STYLE）。 */
         override fun getTerminalCursorStyle(): Int? = null
 
-        override fun logError(tag: String, message: String) = Log.e(tag, message)
-        override fun logWarn(tag: String, message: String) = Log.w(tag, message)
-        override fun logInfo(tag: String, message: String) = Log.i(tag, message)
-        override fun logDebug(tag: String, message: String) = Log.d(tag, message)
-        override fun logVerbose(tag: String, message: String) = Log.v(tag, message)
-        override fun logStackTraceWithMessage(tag: String, message: String, e: Exception) =
-            Log.e(tag, message, e)
+        override fun logError(tag: String, message: String) { Log.e(tag, message) }
+        override fun logWarn(tag: String, message: String) { Log.w(tag, message) }
+        override fun logInfo(tag: String, message: String) { Log.i(tag, message) }
+        override fun logDebug(tag: String, message: String) { Log.d(tag, message) }
+        override fun logVerbose(tag: String, message: String) { Log.v(tag, message) }
+        override fun logStackTraceWithMessage(tag: String, message: String, e: Exception) { Log.e(tag, message, e) }
 
-        override fun logStackTrace(tag: String, e: Exception) = Log.e(tag, "stacktrace", e)
+        override fun logStackTrace(tag: String, e: Exception) { Log.e(tag, "stacktrace", e) }
     }
 
     /** Termux 视图回调：方法名必须与 TerminalViewClient 精确一致（v0.118.3）。 */
@@ -190,15 +189,14 @@ class TerminalViewModel(app: Application, private val hostId: String) : AndroidV
         override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession): Boolean = false
         override fun onEmulatorSet() {}
 
-        override fun logError(tag: String, message: String) = Log.e(tag, message)
-        override fun logWarn(tag: String, message: String) = Log.w(tag, message)
-        override fun logInfo(tag: String, message: String) = Log.i(tag, message)
-        override fun logDebug(tag: String, message: String) = Log.d(tag, message)
-        override fun logVerbose(tag: String, message: String) = Log.v(tag, message)
-        override fun logStackTraceWithMessage(tag: String, message: String, e: Exception) =
-            Log.e(tag, message, e)
+        override fun logError(tag: String, message: String) { Log.e(tag, message) }
+        override fun logWarn(tag: String, message: String) { Log.w(tag, message) }
+        override fun logInfo(tag: String, message: String) { Log.i(tag, message) }
+        override fun logDebug(tag: String, message: String) { Log.d(tag, message) }
+        override fun logVerbose(tag: String, message: String) { Log.v(tag, message) }
+        override fun logStackTraceWithMessage(tag: String, message: String, e: Exception) { Log.e(tag, message, e) }
 
-        override fun logStackTrace(tag: String, e: Exception) = Log.e(tag, "stacktrace", e)
+        override fun logStackTrace(tag: String, e: Exception) { Log.e(tag, "stacktrace", e) }
     }
 
     init {
