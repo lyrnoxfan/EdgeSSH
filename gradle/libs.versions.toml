@@ -11,8 +11,17 @@ securityCrypto = "1.1.0"
 sshj = "0.41.1"
 termux = "v0.118.3"
 guavaListenablefuture = "9999.0-empty-to-avoid-conflict-with-guava"
+bcprov = "1.84"
+junit = "4.13.2"
+json = "20240303"
+sshd = "2.16.0"
 
 [libraries]
+bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bcprov" }
+junit = { module = "junit:junit", version.ref = "junit" }
+json = { module = "org.json:json", version.ref = "json" }
+sshd-sftp = { module = "org.apache.sshd:sshd-sftp", version.ref = "sshd" }
+androidx-ui-tooling-core = { module = "androidx.compose.ui:ui-tooling" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 androidx-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "lifecycle" }

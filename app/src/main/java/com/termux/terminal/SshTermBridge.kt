@@ -1,64 +1,62 @@
 package com.termux.terminal
 
-/**
- * 把 Termux 的 [TerminalSession] 接到 SSH 通道，而不是本地 pty。
- *
- * 原理：[TerminalSession] 的构造器本身不 fork（fork 发生在 initializeEmulator，
- * 只有 updateSize 在 mEmulator == null 时才会调它）。我们用公开构造器创建 session，
- * 把 [TerminalSession.mShellPid] 设为 1（>0 即可让 write()/writeCodePoint()
- * 把用户按键排进 mTerminalToProcessIOQueue），再手动注入 [TerminalEmulator]。
- * 之后：
- * - 远端输出：SSH 读线程 -> [feedOutput] -> mProcessToTerminalIOQueue
- *   -> 主线程 handler -> emulator.append -> 刷新屏幕；
- * - 用户输入：TerminalView -> session.write()/writeCodePoint() -> mTerminalToProcessIOQueue，
- *   由调用方开线程用 [readInput] 阻塞读出，写进 SSH stdin。
- *
- * 注意：此类必须放在 com.termux.terminal 包下才能访问包级可见的成员。
- */
+import androidx.annotation.MainThread
+
+/** 仅在此处访问同包的 Termux v0.118.3 会话字段；不启动本地进程。 */
 object SshTermBridge {
-
-    /** TerminalSession.MainThreadHandler.MSG_NEW_INPUT 的值（该常量是 private，此处硬编码）。 */
-    private const val MSG_NEW_INPUT = 1
-
-    fun createSession(
-        client: TerminalSessionClient,
-        transcriptRows: Int = 5000,
-    ): TerminalSession {
+    @MainThread
+    fun createSession(client: TerminalSessionClient, transcriptRows: Int = 5000): TerminalSession {
         val session = TerminalSession(null, null, null, null, transcriptRows, client)
+        // TerminalSession.write 仅在 pid > 0 时入队。该会话绝不调用 finishIfRunning。
         session.mShellPid = 1
-        session.mEmulator =
-            TerminalEmulator(session, 80, 24, 0, 0, transcriptRows, client)
+        val output = object : TerminalOutput() {
+            override fun write(data: ByteArray, offset: Int, count: Int) {
+                if (count > 0) session.write(data, offset, count)
+            }
+            override fun titleChanged(oldTitle: String?, newTitle: String?) =
+                session.titleChanged(oldTitle, newTitle)
+            override fun onBell() = session.onBell()
+            override fun onColorsChanged() = session.onColorsChanged()
+
+            // 远端 OSC 52 不应修改本机剪贴板。用户选区的复制/粘贴仍走 TerminalSession。
+            override fun onCopyTextToClipboard(text: String?) = Unit
+            override fun onPasteTextFromClipboard() = Unit
+        }
+        session.mEmulator = TerminalEmulator(output, 80, 24, 0, 0, transcriptRows, client).apply {
+            mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND] = 0xFF071D20.toInt()
+            mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND] = 0xFFDFF7EF.toInt()
+            mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR] = 0xFF6EEBC6.toInt()
+        }
         return session
     }
 
-    /** 把远端发来的字节喂给终端显示（可在任意线程调用）。 */
+    /**
+     * 调用方在主线程同步消费一块数据后再复用读缓冲。直接送入同一个模拟器以保留
+     * 跨包 UTF-8 / ANSI 状态，并绕开 Termux 4 KiB 队列“写完才发通知”的死锁。
+     */
+    @MainThread
     fun feedOutput(
         session: TerminalSession,
         data: ByteArray,
         offset: Int = 0,
         count: Int = data.size - offset,
     ) {
-        if (session.mProcessToTerminalIOQueue.write(data, offset, count)) {
-            session.mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT)
-        }
+        require(offset in 0..data.size && count in 0..(data.size - offset))
+        if (count == 0 || !session.isRunning) return
+        val chunk = if (offset == 0) data else data.copyOfRange(offset, offset + count)
+        session.mEmulator.append(chunk, count)
+        session.mClient.onTextChanged(session)
     }
 
-    /**
-     * 阻塞读取用户输入；队列被 close 时返回 -1。
-     * 调用方应起独立线程循环调用，把读到的字节写进 SSH 通道的 stdin。
-     */
+    /** 仅供独立输入线程阻塞读取，关闭会话时唤醒并返回 -1。 */
     fun readInput(session: TerminalSession, buf: ByteArray): Int =
         session.mTerminalToProcessIOQueue.read(buf, true)
 
-    /**
-     * 当前终端列数/行数（v0.118.3 的 TerminalEmulator 用公开字段 mColumns/mRows，
-     * 没有 getter；本函数在同包内直接读取）。
-     */
     fun columns(session: TerminalSession): Int = session.mEmulator?.mColumns ?: 80
     fun rows(session: TerminalSession): Int = session.mEmulator?.mRows ?: 24
 
     fun close(session: TerminalSession) {
-        session.mShellPid = -1
+        synchronized(session) { session.mShellPid = -1 }
         session.mTerminalToProcessIOQueue.close()
         session.mProcessToTerminalIOQueue.close()
     }

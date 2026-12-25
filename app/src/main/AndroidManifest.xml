@@ -6,6 +6,7 @@
     <application
         android:name=".EdgeSshApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="EdgeSSH"
         android:supportsRtl="true"

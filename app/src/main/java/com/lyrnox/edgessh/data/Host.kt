@@ -15,6 +15,18 @@ data class Host(
     val authType: String = AUTH_PASSWORD,
     val group: String = "",
 ) {
+    /** 仅用于展示和检索，持久化仍使用原有字段。 */
+    val endpoint: String
+        get() {
+            val address = if (':' in hostname) "[${hostname.removeSurrounding("[", "]")}]" else hostname
+            return "$username@$address:$port"
+        }
+
+    fun matches(query: String): Boolean = query.trim().let { term ->
+        term.isEmpty() || name.contains(term, ignoreCase = true) ||
+            endpoint.contains(term, ignoreCase = true) || group.contains(term, ignoreCase = true)
+    }
+
     companion object {
         const val AUTH_PASSWORD = "password"
         const val AUTH_KEY = "key"

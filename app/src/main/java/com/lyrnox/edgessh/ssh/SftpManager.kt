@@ -2,153 +2,166 @@ package com.lyrnox.edgessh.ssh
 
 import java.io.File
 import java.io.InputStream
-import net.schmizz.sshj.sftp.SFTPClient
-import net.schmizz.sshj.xfer.FileSystemFile
-import net.schmizz.sshj.xfer.LocalFileFilter
-import net.schmizz.sshj.xfer.LocalSourceFile
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import net.schmizz.sshj.sftp.FileAttributes
+import net.schmizz.sshj.sftp.FileMode
+import net.schmizz.sshj.sftp.OpenMode
+import net.schmizz.sshj.sftp.RenameFlags
+import net.schmizz.sshj.sftp.Response
+import net.schmizz.sshj.sftp.SFTPClient
+import net.schmizz.sshj.sftp.SFTPException
 
-/**
- * SFTP 文件管理。内部懒持有单个 [SFTPClient]（[SshConnection.openSftp]），
- * 所有操作都在 Dispatchers.IO 上执行。
- *
- * 注意：[SshConnection.disconnect] 后这个 manager 的 client 即失效，
- * 调用方应在重连后重新 new SftpManager 或先调 [close]。
- */
+/** 每条 SSH 连接懒建一个 SFTP 通道；阻塞的关闭操作也应从 IO 线程调用。 */
 class SftpManager(private val conn: SshConnection) {
-
     data class Entry(
         val name: String,
-        /** 完整远端路径，如 "/home/user/a.txt" */
         val path: String,
         val isDir: Boolean,
         val size: Long,
-        /** 毫秒时间戳（远端 mtime 秒 -> 毫秒） */
         val lastModified: Long,
+        val isLink: Boolean = false,
     )
 
     private val lock = Any()
-
-    @Volatile
     private var sftp: SFTPClient? = null
 
-    /** 懒获取 SFTPClient。必须在 IO 线程上调用（openSftp 含建通道的网络往返）。 */
     private fun client(): SFTPClient = synchronized(lock) {
         sftp ?: conn.openSftp().also { sftp = it }
     }
 
-    /** 列出目录：目录优先、按名称排序，跳过 "." 和 ".."。 */
     suspend fun listDir(path: String): List<Entry> = withContext(Dispatchers.IO) {
-        client().ls(path)
-            .asSequence()
-            .filter { it.name != "." && it.name != ".." }
+        val dir = RemotePaths.directory(path)
+        val c = client()
+        check(c.lstat(dir).type == FileMode.Type.DIRECTORY) { "文件夹已变化，请返回上级目录" }
+        c.ls(dir).asSequence()
+            .filter { RemotePaths.nameError(it.name) == null }
+            .distinctBy { it.name }
             .map { info ->
+                ensureActive()
+                val attrs = info.attributes
                 Entry(
                     name = info.name,
-                    path = joinPath(path, info.name),
-                    isDir = info.isDirectory,
-                    size = info.attributes.size,
-                    lastModified = info.attributes.mtime * 1000L,
+                    path = RemotePaths.join(dir, info.name),
+                    isDir = attrs.type == FileMode.Type.DIRECTORY,
+                    size = if (attrs.has(FileAttributes.Flag.SIZE)) attrs.size else -1L,
+                    lastModified = attrs.mtime * 1000L,
+                    isLink = attrs.type == FileMode.Type.SYMLINK,
                 )
             }
-            .sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
+            .sortedWith(compareBy<Entry> { !it.isDir }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
             .toList()
     }
 
-    /** 下载远端文件到本地。本地父目录不存在会自动创建。 */
-    suspend fun download(remotePath: String, localFile: File) = withContext(Dispatchers.IO) {
-        localFile.parentFile?.mkdirs()
-        // SFTPClient 没有 get(remote, OutputStream) 重载，走 fileTransfer + FileSystemFile
-        client().fileTransfer.download(remotePath, FileSystemFile(localFile))
-    }
+    suspend fun download(remotePath: String, localFile: File) = download(remotePath, localFile) {}
 
-    /** 把输入流上传为远端文件（覆盖）。流长度未知时按流式传输。 */
-    suspend fun uploadStream(input: InputStream, remotePath: String) = withContext(Dispatchers.IO) {
-        // SFTPClient 没有 put(InputStream, remote) 重载，走 fileTransfer + 轻量包装类
-        val name = remotePath.substringAfterLast('/').ifEmpty { "upload" }
-        client().fileTransfer.upload(StreamSourceFile(input, name), remotePath)
-    }
-
-    /** 建目录（只建一级）。 */
-    suspend fun mkdir(path: String) = withContext(Dispatchers.IO) {
-        client().mkdir(path)
-    }
-
-    /** 重命名/移动。 */
-    suspend fun rename(oldPath: String, newPath: String) = withContext(Dispatchers.IO) {
-        client().rename(oldPath, newPath)
-    }
-
-    /** 删除：文件直接 rm；目录先递归删内容再 rmdir。 */
-    suspend fun delete(entry: Entry): Unit = withContext(Dispatchers.IO) {
-        val c = client()
-        if (entry.isDir) {
-            c.ls(entry.path)
-                .filter { it.name != "." && it.name != ".." }
-                .forEach { info ->
-                    delete(
-                        Entry(
-                            name = info.name,
-                            path = joinPath(entry.path, info.name),
-                            isDir = info.isDirectory,
-                            size = info.attributes.size,
-                            lastModified = info.attributes.mtime * 1000L,
-                        ),
-                    )
+    internal suspend fun download(remotePath: String, localFile: File, progress: (Long) -> Unit) =
+        withContext(Dispatchers.IO) {
+            val path = RemotePaths.target(remotePath)
+            val c = client()
+            check(c.lstat(path).type == FileMode.Type.REGULAR) { "仅支持下载普通文件" }
+            FileTransfers.downloadTo(localFile) { temp ->
+                c.open(path).use { remote ->
+                    val attrs = remote.fetchAttributes()
+                    val size = attrs.size.takeIf { attrs.has(FileAttributes.Flag.SIZE) }
+                    remote.ReadAheadRemoteFileInputStream(4).use { input ->
+                        temp.outputStream().use { output ->
+                            runInterruptible {
+                                FileTransfers.copy(input, output, { ensureActive() }, progress, size)
+                            }
+                        }
+                    }
                 }
-            c.rmdir(entry.path)
-        } else {
-            c.rm(entry.path)
-        }
-    }
-
-    /** 关闭持有的 SFTPClient。幂等。 */
-    fun close() {
-        synchronized(lock) {
-            try {
-                sftp?.close()
-            } catch (_: Exception) {
-                // 关闭时不抛异常
+                ensureActive()
             }
-            sftp = null
+        }
+
+    /** 保留原有覆盖接口；界面只在用户确认后才启用覆盖。输入流由调用方关闭。 */
+    suspend fun uploadStream(input: InputStream, remotePath: String) =
+        uploadStream(input, remotePath, overwrite = true) {}
+
+    internal suspend fun uploadStream(
+        input: InputStream,
+        remotePath: String,
+        overwrite: Boolean,
+        progress: (Long) -> Unit,
+    ): Unit = withContext(Dispatchers.IO) {
+        val path = RemotePaths.target(remotePath)
+        val c = client()
+        val existing = try {
+            c.lstat(path)
+        } catch (e: SFTPException) {
+            if (e.statusCode != Response.StatusCode.NO_SUCH_FILE) throw e
+            null
+        }
+        if (existing != null) {
+            check(overwrite) { "目标已存在，请刷新后重试" }
+            check(existing.type == FileMode.Type.REGULAR) { "仅支持覆盖普通文件" }
+        }
+        ensureActive()
+        val temp = RemotePaths.join(RemotePaths.parent(path), ".upload-${UUID.randomUUID()}.part")
+        val remote = c.open(
+            temp,
+            setOf(OpenMode.CREAT, OpenMode.EXCL, OpenMode.WRITE),
+            FileAttributes.Builder().withPermissions(0x180).build(), // 0600
+        )
+        try {
+            remote.use { handle ->
+                handle.RemoteFileOutputStream(0L, 4).use { output ->
+                    runInterruptible {
+                        FileTransfers.copy(input, output, { ensureActive() }, progress)
+                    }
+                }
+                // Keep ordinary rwx bits on replacement (e.g. executable scripts), never setuid/gid.
+                if (existing != null) {
+                    ensureActive()
+                    val mode = existing.mode.permissionsMask and 0x1ff
+                    handle.setAttributes(FileAttributes.Builder().withPermissions(mode).build())
+                }
+            }
+            ensureActive()
+            // 普通 rename 不覆盖同名目标。服务器不支持原子替换时保留原文件并报错。
+            if (existing != null) c.rename(temp, path, setOf(RenameFlags.OVERWRITE, RenameFlags.ATOMIC))
+            else c.rename(temp, path)
+        } catch (failure: Throwable) {
+            try {
+                c.rm(temp)
+            } catch (cleanup: Exception) {
+                failure.addSuppressed(cleanup)
+            }
+            throw failure
         }
     }
 
-    companion object {
-        /** 拼接远端路径，注意 parent 为 "/" 时不产生 "//"。 */
-        private fun joinPath(parent: String, name: String): String {
-            val p = parent.trimEnd('/')
-            return "$p/$name" // parent="/" -> "/name"
-        }
+    suspend fun mkdir(path: String) = withContext(Dispatchers.IO) {
+        client().mkdir(RemotePaths.target(path))
     }
-}
 
-/**
- * 把任意 InputStream 包装成 sshj 的 LocalSourceFile，用于流式上传。
- * getLength() 返回 -1（长度未知，只用于默认的日志型进度监听，安全）。
- */
-private class StreamSourceFile(
-    private val input: InputStream,
-    private val name: String,
-) : LocalSourceFile {
-    override fun getName(): String = name
+    suspend fun rename(oldPath: String, newPath: String) = withContext(Dispatchers.IO) {
+        client().rename(RemotePaths.target(oldPath), RemotePaths.target(newPath))
+    }
 
-    override fun getLength(): Long = -1L
+    suspend fun delete(entry: Entry) = withContext(Dispatchers.IO) {
+        require(entry.path.substringAfterLast('/') == entry.name) { "文件名与路径不符" }
+        val c = client()
+        val parent = RemotePaths.parent(RemotePaths.target(entry.path))
+        check(c.canonicalize(parent) == parent) { "上级路径指向其他位置，请刷新后重试" }
+        deleteRemoteTree(
+            root = entry.path,
+            allowDirectory = entry.isDir && !entry.isLink,
+            isDirectory = { c.lstat(it).type == FileMode.Type.DIRECTORY },
+            children = { dir -> c.ls(dir).map { it.name } },
+            removeFile = c::rm,
+            removeDirectory = c::rmdir,
+            checkActive = { ensureActive() },
+        )
+    }
 
-    override fun getInputStream(): InputStream = input
-
-    override fun getPermissions(): Int = 0x180 // 0600
-
-    override fun isFile(): Boolean = true
-
-    override fun isDirectory(): Boolean = false
-
-    override fun getChildren(filter: LocalFileFilter?): Iterable<LocalSourceFile> = emptyList()
-
-    override fun providesAtimeMtime(): Boolean = false
-
-    override fun getLastAccessTime(): Long = 0L
-
-    override fun getLastModifiedTime(): Long = 0L
+    fun close() {
+        val client = synchronized(lock) { sftp.also { sftp = null } }
+        runCatching { client?.close() }
+    }
 }

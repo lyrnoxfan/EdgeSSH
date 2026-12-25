@@ -5,110 +5,125 @@ import com.lyrnox.edgessh.ssh.SshConnection
 import com.termux.terminal.SshTermBridge
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-/**
- * SSH 终端控制器：把 sshj 的 shell 通道和 Termux 的 TerminalSession 双向桥接。
- *
- * 用法：
- * ```
- * val controller = SshTerminalController(conn, sessionClient)
- * terminalView.attachSession(controller.termSession)
- * controller.start(cols, rows)
- * // view 尺寸变化时：
- * controller.sendWindowChange(newCols, newRows)
- * // 退出时：
- * controller.close()
- * ```
- */
+/** 每个控制器仅服务一次连接。主线程构造，start / close 在 IO 线程执行。 */
 class SshTerminalController(
     private val conn: SshConnection,
     sessionClient: TerminalSessionClient,
     transcriptRows: Int = 5000,
 ) {
-    val termSession: TerminalSession =
-        SshTermBridge.createSession(sessionClient, transcriptRows)
-
-    @Volatile
-    private var running = false
+    val termSession: TerminalSession = SshTermBridge.createSession(sessionClient, transcriptRows)
+    private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val started = AtomicBoolean()
+    private val finished = CompletableDeferred<Exception?>()
+    private val input = TerminalInputBuffer()
+    private val sizes = Channel<Pair<Int, Int>>(Channel.CONFLATED)
     private var shell: ShellHandle? = null
-    private var readerThread: Thread? = null
-    private var writerThread: Thread? = null
 
-    /** 远端断开时的回调（在 IO 线程调用，UI 侧自行切主线程）。 */
-    var onDisconnected: (() -> Unit)? = null
+    @Volatile var onDisconnected: (() -> Unit)? = null
 
     fun start(cols: Int, rows: Int) {
-        val sh = conn.openShell(cols, rows)
-        shell = sh
-        running = true
+        check(started.compareAndSet(false, true) && !finished.isCompleted)
+        val handle = try {
+            conn.openShell(cols, rows)
+        } catch (e: Exception) {
+            close()
+            throw e
+        }
+        val attached = synchronized(this) {
+            if (!finished.isCompleted) shell = handle
+            shell === handle
+        }
+        if (!attached) {
+            handle.release()
+            return
+        }
 
-        readerThread = Thread({
-            val buf = ByteArray(8192)
-            try {
-                while (running) {
-                    val n = sh.stdout.read(buf)
-                    if (n == -1) break
-                    if (n > 0) SshTermBridge.feedOutput(termSession, buf, 0, n)
-                }
-            } catch (_: Exception) {
-                // 连接断开，见 finally
-            } finally {
-                handleRemoteClosed()
+        worker {
+            val buffer = ByteArray(4096)
+            while (isActive) {
+                val n = SshTermBridge.readInput(termSession, buffer)
+                if (n < 0) break
+                if (n > 0) input.offer(buffer, n)
             }
-        }, "SshTermReader").apply { isDaemon = true; start() }
-
-        writerThread = Thread({
-            val buf = ByteArray(4096)
-            try {
-                while (running) {
-                    val n = SshTermBridge.readInput(termSession, buf)
-                    if (n == -1) break
-                    if (n > 0) {
-                        sh.stdin.write(buf, 0, n)
-                        sh.stdin.flush()
-                    }
+        }
+        worker { input.writeTo(handle.stdin) }
+        worker {
+            val buffer = ByteArray(16 * 1024)
+            while (isActive) {
+                val n = handle.stdout.read(buffer)
+                if (n < 0) break
+                if (n > 0) withContext(Dispatchers.Main) {
+                    SshTermBridge.feedOutput(termSession, buffer, 0, n)
                 }
-            } catch (_: Exception) {
-                // 连接断开
             }
-        }, "SshTermWriter").apply { isDaemon = true; start() }
-    }
-
-    /** 终端尺寸变化时通知远端（对应 ssh window-change）。 */
-    fun sendWindowChange(cols: Int, rows: Int) {
-        try {
-            // 注意：sshj 里 window-change 在 Session.Shell 上，不在 Session 上
-            shell?.shell?.changeWindowDimensions(cols, rows, 0, 0)
-        } catch (_: Exception) {
+        }
+        worker {
+            var previous = cols to rows
+            for (size in sizes) {
+                // IME 动画及双指缩放期间合并连续尺寸，空闲时无轮询。
+                delay(80)
+                val latest = sizes.tryReceive().getOrNull() ?: size
+                if (latest != previous) {
+                    handle.shell.changeWindowDimensions(latest.first, latest.second, 0, 0)
+                    previous = latest
+                }
+            }
         }
     }
 
-    /** 当前终端的列数/行数（用于轮询检测尺寸变化）。 */
+    private fun worker(block: suspend CoroutineScope.() -> Unit) {
+        workers.launch {
+            try {
+                block()
+                finish(null, remote = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                finish(e, remote = true)
+            }
+        }
+    }
+
+    suspend fun awaitDisconnect(): Exception? = finished.await()
+
+    fun sendWindowChange(cols: Int, rows: Int) {
+        if (cols > 0 && rows > 0) sizes.trySend(cols to rows)
+    }
+
     fun currentCols(): Int = SshTermBridge.columns(termSession)
     fun currentRows(): Int = SshTermBridge.rows(termSession)
 
-    private fun handleRemoteClosed() {
-        if (!running) return
-        running = false
-        val msg = "\r\n[SSH 连接已断开]\r\n".toByteArray()
-        SshTermBridge.feedOutput(termSession, msg, 0, msg.size)
-        onDisconnected?.invoke()
+    /** EOF、读写失败、主动断开可能同时到达，只有第一个负责释放资源。 */
+    private fun finish(cause: Exception?, remote: Boolean) {
+        if (!finished.complete(cause)) return
+        val handle = synchronized(this) { shell.also { shell = null } }
+        SshTermBridge.close(termSession)
+        workers.cancel()
+        sizes.close()
+        input.close()
+        handle?.release()
+        conn.disconnect()
+        if (remote) onDisconnected?.invoke()
+        onDisconnected = null
     }
 
-    fun close() {
-        running = false
-        try {
-            shell?.shell?.close()
-        } catch (_: Exception) {
-        }
-        try {
-            shell?.session?.close()
-        } catch (_: Exception) {
-        }
-        SshTermBridge.close(termSession)
-        try {
-            conn.disconnect()
-        } catch (_: Exception) {
-        }
+    private fun ShellHandle.release() {
+        runCatching { shell.close() }
+        runCatching { session.close() }
     }
+
+    fun close() = finish(null, remote = false)
 }

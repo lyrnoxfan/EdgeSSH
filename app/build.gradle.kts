@@ -13,8 +13,8 @@ android {
         applicationId = "com.lyrnox.edgessh"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {
@@ -43,6 +43,10 @@ android {
 }
 
 dependencies {
+    testImplementation(libs.junit)
+    testImplementation(libs.json)
+    // Loopback interoperability tests only; no SSH server is shipped in the app.
+    testImplementation(libs.sshd.sftp)
     val composeBom = platform(libs.androidx.compose.bom)
     implementation(composeBom)
     androidTestImplementation(composeBom)
@@ -54,10 +58,9 @@ dependencies {
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.core)
-    implementation("androidx.compose.material:material-icons-extended")
     implementation(libs.androidx.ui)
     implementation(libs.androidx.ui.tooling.preview)
-    debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation(libs.androidx.ui.tooling.core)
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.security.crypto)
@@ -65,7 +68,7 @@ dependencies {
     // SSH/SFTP (Apache-2.0)
     implementation(libs.sshj)
     // sshj declares this as runtime-only; the Application uses its provider class directly.
-    implementation("org.bouncycastle:bcprov-jdk18on:1.84")
+    implementation(libs.bcprov)
 
     // Terminal emulation + view, Termux libraries via JitPack (Apache-2.0)
     implementation(libs.termux.terminal.view)

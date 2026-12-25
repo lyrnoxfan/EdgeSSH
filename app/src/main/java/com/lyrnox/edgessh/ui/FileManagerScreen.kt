@@ -4,160 +4,147 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
-import android.util.Log
 import android.webkit.MimeTypeMap
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.DriveFileRenameOutline
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.withResumed
 import androidx.navigation.NavController
 import com.lyrnox.edgessh.data.FingerprintStore
 import com.lyrnox.edgessh.data.HostStore
 import com.lyrnox.edgessh.ssh.FingerprintUnknownException
+import com.lyrnox.edgessh.ssh.RemotePaths
 import com.lyrnox.edgessh.ssh.SftpManager
 import com.lyrnox.edgessh.ssh.SshConnection
+import com.lyrnox.edgessh.ssh.connectionErrorMessage
 import java.io.File
+import java.nio.file.Files
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import net.schmizz.sshj.sftp.Response.StatusCode
+import net.schmizz.sshj.sftp.SFTPException
 
-private const val TAG = "FileManager"
-private const val CONNECT_TIMEOUT_MS = 15_000
-
-/** 远端路径拼接。 */
-private fun joinRemote(parent: String, name: String): String =
-    if (parent == "/") "/$name" else "$parent/$name"
-
-/** 取父目录。 */
-private fun parentRemote(path: String): String {
-    if (path == "/") return "/"
-    return path.trimEnd('/').substringBeforeLast("/", "").ifEmpty { "/" }
-}
-
-/** 人性化文件大小。 */
-private fun formatSize(bytes: Long): String {
-    if (bytes < 0) return ""
-    if (bytes < 1024) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024) return "%.1f KB".format(kb)
-    val mb = kb / 1024.0
-    if (mb < 1024) return "%.1f MB".format(mb)
-    return "%.2f GB".format(mb / 1024.0)
-}
-
-/** 读 SAF 选中文件的文件名。 */
-private fun Context.displayName(uri: Uri): String? {
-    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-        if (c.moveToFirst()) return c.getString(0)
+private fun fileError(error: Exception): String = when (error) {
+    is SFTPException -> when (error.statusCode) {
+        StatusCode.PERMISSION_DENIED -> "没有访问权限，请检查远端文件权限"
+        StatusCode.NO_SUCH_FILE, StatusCode.NO_SUCH_PATH -> "文件或目录已不存在，请刷新"
+        StatusCode.FILE_ALREADY_EXISTS -> "已存在同名文件或目录"
+        StatusCode.WRITE_PROTECT -> "远端目录为只读"
+        StatusCode.NO_SPACE_ON_FILESYSTEM, StatusCode.QUOTA_EXCEEDED -> "远端空间或配额不足"
+        StatusCode.OP_UNSUPPORTED -> "服务器不支持此操作"
+        else -> "请检查远端权限、同名文件和网络连接"
     }
-    return uri.lastPathSegment?.substringAfterLast('/')
+    is SecurityException -> "请重新选择文件并允许访问"
+    else -> error.message?.take(160) ?: "请检查文件权限和网络连接"
 }
 
-/**
- * 用外部应用打开下载好的文件；没有可打开的应用时返回 false。
- * 依赖 manifest 里已配好的 FileProvider（authorities = "${applicationId}.fileprovider"）。
- */
-private fun openWithExternalApp(context: Context, file: File): Boolean {
-    return try {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val mime = MimeTypeMap.getSingleton()
-            .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        context.startActivity(Intent.createChooser(intent, "打开文件"))
-        true
-    } catch (e: Exception) {
-        Log.w(TAG, "open file failed", e)
-        false
+private fun formatSize(bytes: Long): String = when {
+    bytes < 0 -> "大小未知"
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024L * 1024 -> "%.1f KB".format(bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / 1048576.0)
+    else -> "%.2f GB".format(bytes / 1073741824.0)
+}
+
+private fun Context.displayName(uri: Uri): String {
+    val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        val index = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (index >= 0 && c.moveToFirst()) c.getString(index) else null
     }
+    return RemotePaths.checkedName(name ?: "upload_${System.currentTimeMillis()}")
 }
 
-/** 未确认的指纹信息。 */
-data class FpPrompt(
-    val hostname: String,
-    val port: Int,
-    val sha256: String,
-    val algorithm: String,
-)
+private fun openWithExternalApp(context: Context, file: File): Boolean = try {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    context.startActivity(Intent.createChooser(intent, "打开文件"))
+    true
+} catch (_: Exception) {
+    false
+}
 
-/**
- * 文件管理 ViewModel：自己再建一条 SshConnection 走 SFTP（与终端互不干扰）。
- *
- * 依赖 ssh 包的 SftpManager（其 Entry 为 SftpManager 的嵌套类）：
- * - SftpManager(conn)
- * - listDir(path): List<SftpManager.Entry>（已按目录优先、名称排序）
- * - download(remotePath, localFile) / uploadStream(inputStream, remotePath)
- * - mkdir(path) / rename(oldPath, newPath) / delete(entry)（目录递归删除）
- * - SftpManager.Entry(name, path, isDir, size, lastModified)
- * - close()
- */
+internal data class UploadRequest(val uri: Uri, val name: String, val destination: String)
+
+/** 导航条目拥有此 ViewModel。旋转屏幕和系统文件选择器都不应断开 SFTP。 */
 class FileManagerViewModel(app: Application, private val hostId: String) : AndroidViewModel(app) {
-    private val appCtx = app.applicationContext
-    private val fingerprints = FingerprintStore(appCtx)
+    private val appCtx get() = getApplication<Application>()
+    private val fingerprints by lazy { FingerprintStore(appCtx) }
+    private var conn: SshConnection? = null
+    private var sftpMgr: SftpManager? = null
+    private var operation: Job? = null
 
-    var connecting by mutableStateOf(true)
+    var connecting by mutableStateOf(false)
         private set
-    var fpPrompt by mutableStateOf<FpPrompt?>(null)
+    var fpPrompt by mutableStateOf<FingerprintUnknownException?>(null)
         private set
     var fatalError by mutableStateOf<String?>(null)
         private set
-
     var path by mutableStateOf("/")
         private set
     var entries by mutableStateOf(emptyList<SftpManager.Entry>())
@@ -165,440 +152,468 @@ class FileManagerViewModel(app: Application, private val hostId: String) : Andro
     var loading by mutableStateOf(false)
         private set
     var errorMsg by mutableStateOf<String?>(null)
+        private set
+    internal var directoryError by mutableStateOf<String?>(null)
+        private set
+    internal var transfer by mutableStateOf<String?>(null)
+        private set
+    internal var transferred by mutableLongStateOf(0L)
+        private set
+    internal var pendingOpen by mutableStateOf<File?>(null)
+        private set
+    internal var pendingUpload by mutableStateOf<UploadRequest?>(null)
+        private set
 
-    private var conn: SshConnection? = null
-    private var sftpMgr: SftpManager? = null
+    init { connect() }
 
-    init {
-        connect()
-    }
-
-    fun connect() {
-        viewModelScope.launch {
-            connecting = true
-            fatalError = null
-            fpPrompt = null
-            try {
-                val host = withContext(Dispatchers.IO) { HostStore(appCtx).get(hostId) }
-                    ?: throw IllegalStateException("找不到该主机")
-                val creds = withContext(Dispatchers.IO) { buildSshCredentials(appCtx, host) }
-                val c = SshConnection(appCtx, fingerprints)
-                withContext(Dispatchers.IO) { c.connect(host, creds, CONNECT_TIMEOUT_MS) }
-                conn = c
-                sftpMgr = SftpManager(c)
-                refresh()
-            } catch (e: FingerprintUnknownException) {
-                fpPrompt = FpPrompt(e.hostname, e.port, e.sha256Fingerprint, e.keyAlgorithm)
-            } catch (e: Exception) {
-                Log.w(TAG, "sftp connect failed", e)
-                fatalError = e.message ?: e.toString()
-            } finally {
-                connecting = false
-            }
-        }
-    }
+    fun connect() = startConnection(null)
 
     fun acceptFingerprint() {
-        val p = fpPrompt ?: return
-        fingerprints.put(p.hostname, p.port, p.sha256)
-        fpPrompt = null
-        connect()
+        fpPrompt?.let { startConnection(it) }
     }
 
-    /** 刷新当前目录。 */
-    fun refresh() {
-        val mgr = sftpMgr ?: return
-        viewModelScope.launch {
-            loading = true
-            errorMsg = null
+    private fun startConnection(trust: FingerprintUnknownException?) {
+        if (connecting || loading) return
+        connecting = true
+        fatalError = null
+        fpPrompt = null
+        directoryError = null
+        errorMsg = null
+        val oldMgr = sftpMgr
+        val oldConn = conn
+        sftpMgr = null
+        conn = null
+        operation = viewModelScope.launch {
+            var candidate: SshConnection? = null
             try {
-                // listDir 已按目录优先、名称排序，直接用
-                entries = withContext(Dispatchers.IO) { mgr.listDir(path) }
+                withContext(NonCancellable + Dispatchers.IO) {
+                    oldMgr?.close()
+                    oldConn?.disconnect()
+                }
+                withContext(Dispatchers.IO) {
+                    val host = HostStore(appCtx).get(hostId) ?: error("找不到该主机")
+                    val credentials = buildSshCredentials(appCtx, host)
+                    if (trust != null) fingerprints.put(trust.hostname, trust.port, trust.sha256Fingerprint)
+                    val connection = SshConnection(fingerprints)
+                    candidate = connection
+                    connection.connect(host, credentials, 15_000)
+                }
+                val connected = checkNotNull(candidate)
+                conn = connected
+                sftpMgr = SftpManager(connected)
+                candidate = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FingerprintUnknownException) {
+                fpPrompt = e
             } catch (e: Exception) {
-                errorMsg = "读取目录失败：${e.message}"
+                fatalError = connectionErrorMessage(e)
+            } finally {
+                candidate?.let { withContext(NonCancellable + Dispatchers.IO) { it.disconnect() } }
+                connecting = false
+            }
+            if (sftpMgr != null) refresh()
+        }
+    }
+
+    /** 主线程串行提交。加载成功时同时替换路径与列表，失败时仍保留原目录。 */
+    private fun runOperation(
+        errorPrefix: String,
+        transferLabel: String? = null,
+        block: suspend (SftpManager) -> Unit,
+    ) {
+        val mgr = sftpMgr ?: return
+        if (loading || connecting) return
+        loading = true
+        errorMsg = null
+        transferred = 0L
+        transfer = transferLabel
+        operation = viewModelScope.launch {
+            try {
+                block(mgr)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ensureActive()
+                errorMsg = "$errorPrefix：${fileError(e)}"
             } finally {
                 loading = false
+                transfer = null
             }
         }
     }
 
-    /** 写操作（新建/删除/重命名/上传）走这里，成功后自动刷新。 */
-    private fun mutate(errorPrefix: String, block: suspend (SftpManager) -> Unit) {
-        val mgr = sftpMgr ?: return
-        viewModelScope.launch {
-            loading = true
-            errorMsg = null
-            try {
-                withContext(Dispatchers.IO) { block(mgr) }
-            } catch (e: Exception) {
-                errorMsg = "$errorPrefix：${e.message}"
-                loading = false
-                return@launch
-            }
-            refresh()
+    private suspend fun loadDirectory(mgr: SftpManager, target: String) {
+        try {
+            val loaded = mgr.listDir(target)
+            entries = loaded
+            path = target
+            directoryError = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (path != target) throw e
+            entries = emptyList()
+            directoryError = fileError(e)
         }
     }
+
+    fun refresh() = runOperation("读取目录失败") { loadDirectory(it, path) }
 
     fun enter(dir: SftpManager.Entry) {
-        path = dir.path
-        refresh()
+        if (dir.isDir && !dir.isLink) runOperation("打开目录失败") { loadDirectory(it, dir.path) }
     }
 
     fun goUp() {
-        val parent = parentRemote(path)
-        if (parent != path) {
-            path = parent
-            refresh()
+        if (path != "/") runOperation("返回上级失败") { loadDirectory(it, RemotePaths.parent(path)) }
+    }
+
+    fun mkdir(name: String) = runOperation("新建文件夹失败") {
+        it.mkdir(RemotePaths.join(path, name))
+        loadDirectory(it, path)
+    }
+
+    fun rename(entry: SftpManager.Entry, newName: String) = runOperation("重命名失败") {
+        it.rename(entry.path, RemotePaths.join(RemotePaths.parent(entry.path), newName))
+        loadDirectory(it, path)
+    }
+
+    fun delete(entry: SftpManager.Entry) = runOperation("删除失败") {
+        try {
+            it.delete(entry)
+        } finally {
+            // 目录删除可能只完成一部分，失败也要刷新。
+            loadDirectory(it, path)
         }
     }
 
-    fun mkdir(name: String) = mutate("新建文件夹失败") { it.mkdir(joinRemote(path, name)) }
-
-    fun rename(entry: SftpManager.Entry, newName: String) = mutate("重命名失败") {
-        it.rename(entry.path, joinRemote(parentRemote(entry.path), newName))
-    }
-
-    fun delete(entry: SftpManager.Entry) = mutate("删除失败") { it.delete(entry) }
-
-    /** 下载到 getExternalFilesDir("downloads")，完成后回调本地文件。 */
-    fun download(entry: SftpManager.Entry, onDone: (File) -> Unit) {
-        val mgr = sftpMgr ?: return
-        viewModelScope.launch {
-            loading = true
-            errorMsg = null
-            try {
-                val dir = File(appCtx.getExternalFilesDir("downloads"), "").apply { mkdirs() }
-                val local = File(dir, entry.name)
-                withContext(Dispatchers.IO) { mgr.download(entry.path, local) }
-                onDone(local)
-            } catch (e: Exception) {
-                errorMsg = "下载失败：${e.message}"
-            } finally {
-                loading = false
+    private fun progressReporter(): (Long) -> Unit {
+        var last = 0L
+        return { bytes ->
+            val now = SystemClock.elapsedRealtime()
+            if (now - last >= 120 || last == 0L) {
+                transferred = bytes
+                last = now
             }
         }
     }
 
-    /** 上传 SAF 选中的文件到当前目录。 */
-    fun upload(uri: Uri) {
-        mutate("上传失败") { mgr ->
-            val name = appCtx.displayName(uri) ?: "upload_${System.currentTimeMillis()}"
-            val remote = joinRemote(path, name)
-            val input = appCtx.contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("打不开选中的文件")
-            input.use { mgr.uploadStream(it, remote) }
+    fun download(entry: SftpManager.Entry, onDone: (File) -> Unit = { pendingOpen = it }) =
+        runOperation("下载失败", "正在下载 ${entry.name}") { mgr ->
+            val local = withContext(Dispatchers.IO) {
+                val name = RemotePaths.checkedName(entry.name)
+                val base = appCtx.getExternalFilesDir("downloads") ?: File(appCtx.cacheDir, "shared")
+                Files.createDirectories(base.toPath())
+                // 独立目录避免覆盖同名文件，也避免复用已授予其他应用的 URI。
+                val dir = Files.createTempDirectory(base.toPath(), "file-").toFile()
+                val file = File(dir, name)
+                try {
+                    mgr.download(entry.path, file, progressReporter())
+                    file
+                } catch (failure: Throwable) {
+                    dir.delete()
+                    throw failure
+                }
+            }
+            onDone(local)
+        }
+
+    internal fun consumeOpen() { pendingOpen = null }
+
+    fun upload(uri: Uri) = runOperation("上传失败", "正在准备上传") { mgr ->
+        val name = withContext(Dispatchers.IO) { appCtx.displayName(uri) }
+        val request = UploadRequest(uri, name, RemotePaths.join(path, name))
+        val existing = entries.firstOrNull { it.name == name }
+        if (existing == null) {
+            uploadFile(mgr, request, overwrite = false)
+        } else {
+            check(!existing.isDir && !existing.isLink) { "已有同名目录或链接，请先更名" }
+            pendingUpload = request
         }
     }
 
-    fun clearError() {
-        errorMsg = null
+    internal fun confirmUpload(overwrite: Boolean) {
+        val request = pendingUpload ?: return
+        pendingUpload = null
+        if (overwrite) runOperation("上传失败", "正在上传 ${request.name}") {
+            uploadFile(it, request, overwrite = true)
+        }
     }
+
+    private suspend fun uploadFile(mgr: SftpManager, request: UploadRequest, overwrite: Boolean) {
+        transfer = "正在上传 ${request.name}"
+        withContext(Dispatchers.IO) {
+            val input = appCtx.contentResolver.openInputStream(request.uri) ?: error("打不开选中的文件")
+            input.use { mgr.uploadStream(it, request.destination, overwrite, progressReporter()) }
+        }
+        transfer = null
+        loadDirectory(mgr, path)
+        errorMsg = "已上传 ${request.name}"
+    }
+
+    internal fun cancelTransfer() {
+        if (transfer == null) return
+        operation?.cancel()
+        transfer = null
+        errorMsg = "已请求取消传输"
+    }
+
+    fun showNotice(message: String) { errorMsg = message }
+    fun clearError() { errorMsg = null }
 
     fun dispose() {
-        // 先同步关闭再清引用：旧实现把关闭放进 viewModelScope 异步执行，但随即把
-        // conn/sftpMgr 置空，协程真正运行时读到的是 null；且 ViewModel 清理时
-        // viewModelScope 会被取消。两条都会导致 SFTPClient 与 SSH 连接泄漏。
-        runCatching { sftpMgr?.close() }
-        runCatching { conn?.disconnect() }
+        val job = operation
+        operation = null
+        job?.cancel()
+        val mgr = sftpMgr
+        val connection = conn
         sftpMgr = null
         conn = null
+        // viewModelScope 在 onCleared 前已被取消，另在 IO 上等临时文件清理完再关通道。
+        if (connection != null) CoroutineScope(Dispatchers.IO).launch {
+            job?.join()
+            mgr?.close()
+            connection.disconnect()
+        }
     }
 
-    override fun onCleared() {
-        runCatching { sftpMgr?.close() }
-        runCatching { conn?.disconnect() }
-        super.onCleared()
-    }
+    override fun onCleared() = dispose()
 }
 
-/** 文件管理页。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FileManagerScreen(nav: NavController, hostId: String) {
-    val app = LocalContext.current.applicationContext as Application
     val context = LocalContext.current
     val vm: FileManagerViewModel = viewModel(
         key = "files-$hostId",
-        factory = HostScopedFactory(app, hostId, ::FileManagerViewModel),
+        factory = HostScopedFactory(context.applicationContext as Application, hostId, ::FileManagerViewModel),
     )
-    val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
-
-    var menuExpanded by remember { mutableStateOf(false) }
-    var fileOpsTarget by remember { mutableStateOf<SftpManager.Entry?>(null) }
-    var mkdirDialog by remember { mutableStateOf(false) }
+    var mkdirDialog by rememberSaveable { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<SftpManager.Entry?>(null) }
     var deleteTarget by remember { mutableStateOf<SftpManager.Entry?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose { vm.dispose() }
-    }
-
-    // SAF 文件选择：上传用
+    val idle = !vm.loading && !vm.connecting && vm.fatalError == null && vm.fpPrompt == null
+    val writable = idle && vm.directoryError == null
+    var uploadDir by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.upload(uri)
+        if (uri != null) {
+            if (writable && uploadDir == vm.path) vm.upload(uri)
+            else vm.showNotice("远端目录已变化，请重新选择上传文件")
+        }
+        uploadDir = null
     }
-
-    fun showSnackbar(msg: String) {
-        scope.launch { snackbar.showSnackbar(msg) }
+    fun selectFile() {
+        uploadDir = vm.path
+        pickFile.launch(arrayOf("*/*"))
     }
-
+    BackHandler(enabled = idle && vm.path != "/") { vm.goUp() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    vm.pendingOpen?.let { file ->
+        LaunchedEffect(file, lifecycle) {
+            lifecycle.withResumed {
+                vm.consumeOpen()
+                if (!openWithExternalApp(context, file)) vm.showNotice("已下载到 ${file.absolutePath}，未能打开")
+            }
+        }
+    }
+    vm.errorMsg?.let { message ->
+        LaunchedEffect(message) {
+            snackbar.showSnackbar(message)
+            vm.clearError()
+        }
+    }
     Scaffold(
         topBar = {
             TopAppBar(
-                title = {
-                    Text(
-                        vm.path,
-                        maxLines = 1,
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                },
+                title = { Text("远程文件", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = { nav.popBackStack() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回终端")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
                     }
                 },
                 actions = {
-                    // 上级目录
-                    if (vm.path != "/") {
-                        IconButton(onClick = vm::goUp) {
-                            Icon(Icons.Filled.ArrowUpward, contentDescription = "上级目录")
-                        }
+                    IconButton(onClick = vm::refresh, enabled = idle) { Icon(Icons.Filled.Refresh, "刷新") }
+                    IconButton(onClick = { mkdirDialog = true }, enabled = writable) {
+                        Icon(EdgeIcons.NewFolder, "新建文件夹")
                     }
-                    IconButton(onClick = vm::refresh) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "刷新")
-                    }
-                    // 新建文件夹 / 上传
-                    Box {
-                        IconButton(onClick = { menuExpanded = true }) {
-                            Icon(Icons.Filled.Add, contentDescription = "新建 / 上传")
-                        }
-                        DropdownMenu(
-                            expanded = menuExpanded,
-                            onDismissRequest = { menuExpanded = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("新建文件夹") },
-                                leadingIcon = { Icon(Icons.Filled.CreateNewFolder, contentDescription = null) },
-                                onClick = { menuExpanded = false; mkdirDialog = true },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("上传文件") },
-                                leadingIcon = { Icon(Icons.Filled.UploadFile, contentDescription = null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    pickFile.launch(arrayOf("*/*"))
-                                },
-                            )
-                        }
+                    IconButton(onClick = { selectFile() }, enabled = writable) {
+                        Icon(EdgeIcons.Upload, "上传文件")
                     }
                 },
             )
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-        ) {
+        Column(Modifier.fillMaxSize().padding(padding)) {
             when {
-                vm.connecting -> {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator()
-                            Spacer(Modifier.height(12.dp))
-                            Text("正在连接 SFTP…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
+                vm.connecting -> FileCenterMessage("正在连接 SFTP…") { CircularProgressIndicator() }
+                vm.fatalError != null -> FileCenterMessage("连接失败", vm.fatalError) {
+                    Button(onClick = vm::connect) { Text("重新连接") }
                 }
-
-                vm.fatalError != null -> {
-                    FileCenterMessage(
-                        title = "连接失败",
-                        message = vm.fatalError,
-                        onRetry = vm::connect,
-                        onBack = { nav.popBackStack() },
-                    )
-                }
-
+                vm.fpPrompt != null -> Unit
                 else -> {
-                    if (vm.entries.isEmpty() && !vm.loading) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("空目录", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    } else {
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(vm.entries, key = { it.path }) { entry ->
-                                ListItem(
-                                    headlineContent = { Text(entry.name) },
-                                    supportingContent = {
-                                        if (!entry.isDir) {
-                                            Text(formatSize(entry.size), style = MaterialTheme.typography.bodySmall)
-                                        }
-                                    },
-                                    leadingContent = {
-                                        Icon(
-                                            if (entry.isDir) Icons.Filled.Folder else Icons.Filled.InsertDriveFile,
-                                            contentDescription = null,
-                                            tint = if (entry.isDir) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    },
-                                    modifier = Modifier.clickable {
-                                        if (entry.isDir) vm.enter(entry)
-                                        else fileOpsTarget = entry
-                                    },
-                                )
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Row(Modifier.fillMaxWidth().padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = vm::goUp, enabled = idle && vm.path != "/") {
+                                Icon(EdgeIcons.Up, "上级目录")
                             }
-                        }
-                    }
-                    if (vm.loading) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
-                        }
-                    }
-                }
-            }
-
-            vm.errorMsg?.let { msg ->
-                // 出错时弹 snackbar，展示后清掉避免重复
-                LaunchedEffect(msg) {
-                    snackbar.showSnackbar(msg)
-                    vm.clearError()
-                }
-            }
-        }
-    }
-
-    // 指纹确认弹窗
-    vm.fpPrompt?.let { p ->
-        AlertDialog(
-            onDismissRequest = { nav.popBackStack() },
-            title = { Text("未知的主机密钥") },
-            text = {
-                Column {
-                    Text("首次连接 ${p.hostname}:${p.port}，请核对服务器密钥指纹：")
-                    Spacer(Modifier.height(8.dp))
-                    Text("算法：${p.algorithm}")
-                    Spacer(Modifier.height(4.dp))
-                    Text("SHA256 指纹：")
-                    SelectionContainer {
-                        Text(p.sha256, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = vm::acceptFingerprint) { Text("信任并继续") } },
-            dismissButton = { TextButton(onClick = { nav.popBackStack() }) { Text("取消") } },
-        )
-    }
-
-    // 点文件：下载 / 重命名 / 删除
-    fileOpsTarget?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { fileOpsTarget = null },
-            title = { Text(entry.name) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(
-                        onClick = {
-                            fileOpsTarget = null
-                            vm.download(entry) { file ->
-                                if (!openWithExternalApp(context, file)) {
-                                    showSnackbar("已保存到 ${file.absolutePath}，没有可打开此文件的应用")
+                            Box(Modifier.weight(1f)) {
+                                SelectionContainer {
+                                    Text(vm.path, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyMedium)
                                 }
                             }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = null)
-                        Spacer(Modifier.padding(horizontal = 4.dp))
-                        Text("下载并打开")
+                            if (vm.directoryError == null && !vm.loading) {
+                                Text("${vm.entries.size} 项", style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
-                    TextButton(
-                        onClick = { fileOpsTarget = null; renameTarget = entry },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Filled.DriveFileRenameOutline, contentDescription = null)
-                        Spacer(Modifier.padding(horizontal = 4.dp))
-                        Text("重命名")
+                    if (vm.loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    vm.transfer?.let { label ->
+                        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(formatSize(vm.transferred), style = MaterialTheme.typography.bodySmall)
+                            }
+                            TextButton(onClick = vm::cancelTransfer) { Text("取消传输") }
+                        }
                     }
-                    TextButton(
-                        onClick = { fileOpsTarget = null; deleteTarget = entry },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                        Spacer(Modifier.padding(horizontal = 4.dp))
-                        Text("删除", color = MaterialTheme.colorScheme.error)
+                    when {
+                        vm.directoryError != null -> FileCenterMessage("读取目录失败", vm.directoryError) {
+                            Button(onClick = vm::refresh, enabled = idle) { Text("重试") }
+                            TextButton(onClick = vm::connect, enabled = idle) { Text("重新连接") }
+                        }
+                        vm.entries.isEmpty() && !vm.loading -> FileCenterMessage("此文件夹为空") {
+                            Button(onClick = { selectFile() }) { Text("上传文件") }
+                        }
+                        else -> key(vm.path) {
+                            LazyColumn(Modifier.fillMaxSize()) {
+                                items(vm.entries, key = { it.path }) { entry ->
+                                    RemoteFileRow(entry, idle, onEnter = { vm.enter(entry) },
+                                        onDownload = { vm.download(entry) }, onRename = { renameTarget = entry },
+                                        onDelete = { deleteTarget = entry })
+                                }
+                            }
+                        }
                     }
                 }
-            },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { fileOpsTarget = null }) { Text("取消") } },
-        )
+            }
+        }
     }
-
-    if (mkdirDialog) {
-        NameInputDialog(
-            title = "新建文件夹",
-            initial = "",
-            confirmLabel = "创建",
-            onConfirm = { mkdirDialog = false; vm.mkdir(it) },
-            onDismiss = { mkdirDialog = false },
-        )
-    }
-
+    vm.fpPrompt?.let { HostKeyDialog(it, vm::acceptFingerprint, { nav.popBackStack() }) }
+    if (mkdirDialog) NameInputDialog("新建文件夹", "", "创建", {
+        mkdirDialog = false
+        vm.mkdir(it)
+    }, { mkdirDialog = false })
     renameTarget?.let { entry ->
-        NameInputDialog(
-            title = "重命名",
-            initial = entry.name,
-            confirmLabel = "确定",
-            onConfirm = { renameTarget = null; vm.rename(entry, it) },
-            onDismiss = { renameTarget = null },
-        )
+        NameInputDialog("重命名", entry.name, "保存", {
+            renameTarget = null
+            vm.rename(entry, it)
+        }, { renameTarget = null })
     }
-
     deleteTarget?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("删除") },
-            text = { Text("确定删除「${entry.name}」吗？${if (entry.isDir) "目录会连同里面的内容一起删除。" else ""}") },
-            confirmButton = {
-                TextButton(onClick = { deleteTarget = null; vm.delete(entry) }) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
-        )
+        val detail = when {
+            entry.isLink -> "仅删除链接，目标文件保持不变。"
+            entry.isDir -> "文件夹及其全部内容将被永久删除。"
+            else -> "删除后无法恢复。"
+        }
+        FileConfirmation("删除「${entry.name}」？", detail, "删除", {
+            deleteTarget = null
+            vm.delete(entry)
+        }, { deleteTarget = null })
+    }
+    vm.pendingUpload?.let { request ->
+        FileConfirmation("覆盖同名文件？", "「${request.name}」已存在，上传后将替换原文件。", "覆盖",
+            { vm.confirmUpload(true) }, { vm.confirmUpload(false) })
     }
 }
 
-/** 错误 / 空状态的居中提示。 */
 @Composable
-private fun FileCenterMessage(
-    title: String,
-    message: String?,
-    onRetry: () -> Unit,
-    onBack: () -> Unit,
+private fun RemoteFileRow(
+    entry: SftpManager.Entry,
+    enabled: Boolean,
+    onEnter: () -> Unit,
+    onDownload: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
 ) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(24.dp),
-        ) {
-            Text(title, style = MaterialTheme.typography.titleLarge)
-            if (!message.isNullOrBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    var expanded by remember { mutableStateOf(false) }
+    val details = remember(entry) {
+        val type = when {
+            entry.isLink -> "符号链接"
+            entry.isDir -> "文件夹"
+            else -> formatSize(entry.size)
+        }
+        if (entry.lastModified <= 0) type else {
+            val date = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+            "$type · ${date.format(Date(entry.lastModified))}"
+        }
+    }
+    ListItem(
+        headlineContent = { Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        supportingContent = { Text(details, style = MaterialTheme.typography.bodySmall) },
+        leadingContent = {
+            val icon = when {
+                entry.isLink -> EdgeIcons.Link
+                entry.isDir -> EdgeIcons.Folder
+                else -> EdgeIcons.File
             }
-            Spacer(Modifier.height(16.dp))
-            TextButton(onClick = onRetry) { Text("重试") }
-            TextButton(onClick = onBack) { Text("返回") }
+            Icon(icon, null, tint = if (entry.isDir) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant)
+        },
+        trailingContent = {
+            Box {
+                IconButton(onClick = { expanded = true }, enabled = enabled) {
+                    Icon(Icons.Filled.MoreVert, "${entry.name} 的操作")
+                }
+                DropdownMenu(expanded && enabled, onDismissRequest = { expanded = false }) {
+                    if (!entry.isDir && !entry.isLink) DropdownMenuItem(
+                        text = { Text("下载并打开") }, leadingIcon = { Icon(EdgeIcons.Download, null) },
+                        onClick = { expanded = false; onDownload() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("重命名") }, leadingIcon = { Icon(EdgeIcons.Rename, null) },
+                        onClick = { expanded = false; onRename() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = { expanded = false; onDelete() },
+                    )
+                }
+            }
+        },
+        modifier = Modifier.clickable(enabled = enabled) {
+            if (entry.isDir) onEnter() else expanded = true
+        },
+    )
+}
+
+@Composable
+private fun FileCenterMessage(title: String, message: String? = null, actions: @Composable () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            if (!message.isNullOrBlank()) Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            actions()
         }
     }
 }
 
-/** 通用名称输入框（新建文件夹 / 重命名）。 */
+@Composable
+private fun FileConfirmation(title: String, message: String, label: String, confirm: () -> Unit, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(title) },
+        text = { Text(message) },
+        confirmButton = { TextButton(onClick = confirm) { Text(label, color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+    )
+}
+
 @Composable
 private fun NameInputDialog(
     title: String,
@@ -607,33 +622,26 @@ private fun NameInputDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var text by remember { mutableStateOf(initial) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var text by rememberSaveable(initial) { mutableStateOf(initial) }
+    val error = RemotePaths.nameError(text)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it; error = null },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                error?.let {
-                    Spacer(Modifier.height(4.dp))
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
-            }
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                label = { Text("名称") },
+                isError = text.isNotEmpty() && error != null,
+                supportingText = { if (error != null) Text(error) },
+                modifier = Modifier.fillMaxWidth(),
+            )
         },
         confirmButton = {
-            TextButton(onClick = {
-                if (text.isBlank() || text.contains('/')) {
-                    error = "名称不能为空，也不能包含 /"
-                } else {
-                    onConfirm(text.trim())
-                }
-            }) { Text(confirmLabel) }
+            TextButton(onClick = { onConfirm(text) }, enabled = error == null && text != initial) {
+                Text(confirmLabel)
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )

@@ -1,243 +1,373 @@
 package com.lyrnox.edgessh.ui
 
 import android.app.Application
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import com.lyrnox.edgessh.data.CredentialStore
 import com.lyrnox.edgessh.data.Host
 import com.lyrnox.edgessh.data.HostStore
+import com.lyrnox.edgessh.data.HostValidator
+import com.lyrnox.edgessh.data.HostValidator.Field
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * 主机新增 / 编辑页（id == "new" 为新建）。
- * 直接用 Compose state，不单独建 ViewModel；保存走 IO 线程。
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun HostEditScreen(nav: NavController, id: String) {
-    val app = LocalContext.current.applicationContext as Application
-    val scope = rememberCoroutineScope()
-    val isNew = id == "new"
+/** 草稿仅保存在本页面的 ViewModel 中，旋转屏幕时保留，凭据不写入 savedInstanceState。 */
+private class HostEditViewModel(app: Application, id: String) : AndroidViewModel(app) {
+    private val context get() = getApplication<Application>()
+    private val isNew = id == "new"
+    private val hostId = if (isNew) UUID.randomUUID().toString() else id
+    private var original by mutableStateOf<Host?>(null)
+    private var storedCredential by mutableStateOf(false)
+    var replaceCredential by mutableStateOf(false)
+    var confirmReuse by mutableStateOf(false)
+    var name by mutableStateOf("")
+    var hostname by mutableStateOf("")
+    var port by mutableStateOf("22")
+    var username by mutableStateOf("root")
+    var group by mutableStateOf("")
+    var authType by mutableStateOf(Host.AUTH_PASSWORD)
+    var password by mutableStateOf("")
+    var privateKey by mutableStateOf("")
+    var passphrase by mutableStateOf("")
+    var loading by mutableStateOf(!isNew)
+        private set
+    var loadFailed by mutableStateOf(false)
+        private set
+    var saving by mutableStateOf(false)
+        private set
+    var saved by mutableStateOf(false)
+        private set
+    var saveFailed by mutableStateOf(false)
+        private set
+    var submitted by mutableStateOf(false)
+        private set
 
-    var name by rememberSaveable { mutableStateOf("") }
-    var hostname by rememberSaveable { mutableStateOf("") }
-    var port by rememberSaveable { mutableStateOf("22") }
-    var username by rememberSaveable { mutableStateOf("root") }
-    var authType by rememberSaveable { mutableStateOf(Host.AUTH_PASSWORD) }
-    var password by rememberSaveable { mutableStateOf("") }
-    var privateKey by rememberSaveable { mutableStateOf("") }
-    var passphrase by rememberSaveable { mutableStateOf("") }
-    var group by rememberSaveable { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-    var loaded by remember { mutableStateOf(isNew) }
+    val canReuse: Boolean get() = storedCredential && authType == original?.authType
+    val reuse: Boolean get() = canReuse && !replaceCredential
+    private val destinationChanged: Boolean get() = original?.let {
+        !HostValidator.normalizeAddress(hostname).equals(it.hostname, ignoreCase = true) ||
+            HostValidator.parsePort(port) != it.port || username.trim() != it.username
+    } ?: false
+    val dirty: Boolean get() = name != original?.name.orEmpty() || hostname != original?.hostname.orEmpty() ||
+        port != (original?.port ?: 22).toString() || username != (original?.username ?: "root") ||
+        group != original?.group.orEmpty() || authType != (original?.authType ?: Host.AUTH_PASSWORD) ||
+        password.isNotEmpty() || privateKey.isNotEmpty() || passphrase.isNotEmpty()
 
-    // 编辑时回填已有数据（含已存凭据，避免改个别字段时把凭据清掉）
-    LaunchedEffect(id) {
-        if (!isNew) {
-            val h = withContext(Dispatchers.IO) { HostStore(app).get(id) }
-            if (h == null) {
-                nav.popBackStack()
-                return@LaunchedEffect
+    val errors by derivedStateOf {
+        if (!submitted) emptyMap() else HostValidator.validate(
+            name, hostname, port, username, authType, password, privateKey, reuse,
+        )
+    }
+
+    init { if (!isNew) load() }
+
+    fun load() {
+        loading = true
+        loadFailed = false
+        viewModelScope.launch {
+            try {
+                val (host, hasCredential) = withContext(Dispatchers.IO) {
+                    val host = checkNotNull(HostStore(context).get(hostId))
+                    val creds = CredentialStore(context)
+                    // 保留旧凭据时，不将原密码、私钥或口令回填到输入框。
+                    val present = if (host.authType == Host.AUTH_KEY) !creds.getPrivateKey(hostId).isNullOrBlank()
+                        else !creds.getPassword(hostId).isNullOrEmpty()
+                    host to present
+                }
+                original = host
+                storedCredential = hasCredential
+                name = host.name
+                hostname = host.hostname
+                port = host.port.toString()
+                username = host.username
+                group = host.group
+                authType = host.authType
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                loadFailed = true
             }
-            name = h.name
-            hostname = h.hostname
-            port = h.port.toString()
-            username = h.username
-            authType = h.authType
-            group = h.group
-            withContext(Dispatchers.IO) {
-                val creds = CredentialStore(app)
-                password = creds.getPassword(id) ?: ""
-                privateKey = creds.getPrivateKey(id) ?: ""
-                passphrase = creds.getPassphrase(id) ?: ""
-            }
-            loaded = true
+            loading = false
         }
     }
 
-    fun doSave() {
-        val portNum = port.toIntOrNull()?.takeIf { it in 1..65535 }
-        if (name.isBlank() || hostname.isBlank() || username.isBlank()) {
-            error = "请填写名称、地址和用户名"
-            return
+    /** 提交时返回首个无效字段，供界面直接聚焦。 */
+    fun save(reuseApproved: Boolean = false): Field? {
+        if (saving || saved || loading || loadFailed) return null
+        submitted = true
+        errors.keys.firstOrNull()?.let { return it }
+        if (reuse && destinationChanged && !reuseApproved) {
+            confirmReuse = true
+            return null
         }
-        if (portNum == null) {
-            error = "端口号不合法（1-65535）"
-            return
-        }
-        if (authType == Host.AUTH_PASSWORD && password.isBlank()) {
-            error = "请填写密码"
-            return
-        }
-        if (authType == Host.AUTH_KEY && privateKey.isBlank()) {
-            error = "请粘贴私钥（PEM 格式）"
-            return
-        }
-        error = null
+        confirmReuse = false
         val host = Host(
-            id = if (isNew) UUID.randomUUID().toString() else id,
+            id = hostId,
             name = name.trim(),
-            hostname = hostname.trim(),
-            port = portNum,
+            hostname = HostValidator.normalizeAddress(hostname),
+            port = checkNotNull(HostValidator.parsePort(port)),
             username = username.trim(),
             authType = authType,
             group = group.trim(),
         )
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                HostStore(app).save(host)
-                val creds = CredentialStore(app)
-                // 先清掉旧凭据（切换认证方式时不留残留），再写新的
-                creds.clear(host.id)
-                if (authType == Host.AUTH_PASSWORD) {
-                    creds.setPassword(host.id, password)
-                } else {
-                    creds.setPrivateKey(host.id, privateKey.trim(), passphrase.ifBlank { null })
+        val previous = original
+        val keep = reuse
+        val secret = if (authType == Host.AUTH_KEY) privateKey.trim() else password
+        val phrase = passphrase.ifEmpty { null }
+        saving = true
+        saveFailed = false
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val hosts = HostStore(context)
+                    val creds = if (keep) null else CredentialStore(context)
+                    hosts.save(host)
+                    if (creds != null) {
+                        try {
+                            if (host.authType == Host.AUTH_KEY) creds.setPrivateKey(hostId, secret, phrase)
+                            else creds.setPassword(hostId, secret)
+                        } catch (e: Exception) {
+                            // 两个存储不共享事务。凭据写入失败时尽量恢复原记录。
+                            if (previous == null) hosts.delete(hostId) else hosts.save(previous)
+                            throw e
+                        }
+                    }
                 }
+                saved = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                saveFailed = true
             }
-            nav.popBackStack()
+            saving = false
         }
+        return null
     }
+}
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HostEditScreen(nav: NavController, id: String) {
+    val app = LocalContext.current.applicationContext as Application
+    val vm: HostEditViewModel = viewModel(factory = HostScopedFactory(app, id, ::HostEditViewModel))
+    val focus = LocalFocusManager.current
+    val targets = remember { Field.entries.associateWith { FocusRequester() } }
+    val snackbar = remember { SnackbarHostState() }
+    var discard by remember { mutableStateOf(false) }
+    val enabled = !vm.saving && !vm.saved
+    fun goBack() {
+        if (!enabled) return
+        if (vm.dirty) discard = true else nav.popBackStack()
+    }
+    fun submit() {
+        val invalid = vm.save()
+        if (invalid != null) targets.getValue(invalid).requestFocus() else focus.clearFocus()
+    }
+    BackHandler(enabled = vm.dirty || !enabled, onBack = ::goBack)
+    LaunchedEffect(vm.saved) { if (vm.saved) nav.popBackStack() }
+    LaunchedEffect(vm.saveFailed) {
+        if (vm.saveFailed) snackbar.showSnackbar("保存失败，请检查本机存储后重试")
+    }
+    val ready = !vm.loading && !vm.loadFailed
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
-                title = { Text(if (isNew) "新增主机" else "编辑主机") },
+                title = { Text(if (id == "new") "新增主机" else "编辑主机") },
                 navigationIcon = {
-                    IconButton(onClick = { nav.popBackStack() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    IconButton(onClick = ::goBack, enabled = enabled) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+                    }
+                },
+                actions = {
+                    if (ready) TextButton(onClick = ::submit, enabled = enabled) {
+                        Text(if (vm.saving) "保存中…" else "保存")
                     }
                 },
             )
         },
     ) { padding ->
-        if (!loaded) {
-            // 编辑数据还没读完时不渲染表单，避免闪一下空表单
-            return@Scaffold
-        }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            OutlinedTextField(
-                value = name, onValueChange = { name = it },
-                label = { Text("名称（备注）") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = hostname, onValueChange = { hostname = it },
-                label = { Text("地址（IP 或域名）") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = port, onValueChange = { port = it },
-                label = { Text("端口") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = username, onValueChange = { username = it },
-                label = { Text("用户名") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(12.dp))
-
-            // 认证方式：密码 / 密钥
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                SegmentedButton(
-                    selected = authType == Host.AUTH_PASSWORD,
-                    onClick = { authType = Host.AUTH_PASSWORD },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                ) { Text("密码") }
-                SegmentedButton(
-                    selected = authType == Host.AUTH_KEY,
-                    onClick = { authType = Host.AUTH_KEY },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                ) { Text("密钥") }
-            }
-            Spacer(Modifier.height(12.dp))
-            if (authType == Host.AUTH_PASSWORD) {
-                OutlinedTextField(
-                    value = password, onValueChange = { password = it },
-                    label = { Text("密码") }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                OutlinedTextField(
-                    value = privateKey, onValueChange = { privateKey = it },
-                    label = { Text("私钥（PEM）") },
-                    minLines = 4, maxLines = 12,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = passphrase, onValueChange = { passphrase = it },
-                    label = { Text("私钥口令（可空）") }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = group, onValueChange = { group = it },
-                label = { Text("分组（可空）") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(16.dp))
-            error?.let {
-                Text(it, color = MaterialTheme.colorScheme.error)
-                Spacer(Modifier.height(8.dp))
-            }
-            Button(onClick = ::doSave, modifier = Modifier.fillMaxWidth()) {
-                Text("保存")
+        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
+            contentAlignment = Alignment.Center) {
+            when {
+                vm.loading -> CircularProgressIndicator()
+                vm.loadFailed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("主机不存在或本机存储读取失败")
+                    TextButton(onClick = vm::load) { Text("重新加载") }
+                }
+                else -> Column(
+                    Modifier.widthIn(max = 640.dp).fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(start = 20.dp, top = 12.dp, end = 20.dp, bottom = 32.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SectionTitle("连接信息")
+                    HostInput("主机名称", vm.name, { vm.name = it }, enabled, targets[Field.NAME],
+                        vm.errors[Field.NAME], hint = "例如：开发服务器")
+                    HostInput("地址", vm.hostname, { vm.hostname = it }, enabled, targets[Field.ADDRESS],
+                        vm.errors[Field.ADDRESS], hint = "域名、IPv4 或 IPv6", keyboard = KeyboardType.Uri)
+                    HostInput("端口", vm.port, { vm.port = it }, enabled, targets[Field.PORT],
+                        vm.errors[Field.PORT], keyboard = KeyboardType.Number)
+                    HostInput("用户名", vm.username, { vm.username = it }, enabled, targets[Field.USERNAME],
+                        vm.errors[Field.USERNAME])
+                    HostInput("分组（选填）", vm.group, { vm.group = it }, enabled, hint = "例如：开发环境",
+                        onDone = { focus.clearFocus() })
+                    Spacer(Modifier.height(2.dp))
+                    SectionTitle("登录方式")
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        listOf(Host.AUTH_PASSWORD, Host.AUTH_KEY).forEachIndexed { index, type ->
+                            SegmentedButton(
+                                selected = vm.authType == type,
+                                enabled = enabled,
+                                onClick = { focus.clearFocus(); vm.authType = type },
+                                shape = SegmentedButtonDefaults.itemShape(index, 2),
+                            ) { Text(if (type == Host.AUTH_KEY) "私钥" else "密码") }
+                        }
+                    }
+                    if (vm.canReuse) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Lock, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (vm.reuse) "沿用已保存的凭据" else "保存后替换原凭据",
+                                Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            TextButton(enabled = enabled, onClick = {
+                                focus.clearFocus()
+                                vm.replaceCredential = !vm.replaceCredential
+                                if (!vm.replaceCredential) {
+                                    if (vm.authType == Host.AUTH_PASSWORD) vm.password = ""
+                                    else {
+                                        vm.privateKey = ""
+                                        vm.passphrase = ""
+                                    }
+                                }
+                            }) { Text(if (vm.reuse) "更换凭据" else "取消更换") }
+                        }
+                    }
+                    if (!vm.reuse) {
+                        if (vm.authType == Host.AUTH_KEY) {
+                            HostInput("私钥（OpenSSH 或 PEM）", vm.privateKey, { vm.privateKey = it },
+                                enabled, targets[Field.KEY], vm.errors[Field.KEY],
+                                keyboard = KeyboardType.Password, multiline = true, hint = "粘贴完整私钥，包含首尾标记")
+                            HostInput("私钥口令（选填）", vm.passphrase, { vm.passphrase = it }, enabled,
+                                keyboard = KeyboardType.Password, onDone = ::submit)
+                        } else {
+                            HostInput("登录密码", vm.password, { vm.password = it }, enabled, targets[Field.PASSWORD],
+                                vm.errors[Field.PASSWORD], keyboard = KeyboardType.Password, onDone = ::submit)
+                        }
+                        Text("登录凭据仅加密保存在这台设备上。", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Button(onClick = ::submit, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
+                        Text(if (vm.saving) "正在保存…" else "保存主机")
+                    }
+                }
             }
         }
     }
+    if (vm.confirmReuse) AlertDialog(
+        onDismissRequest = { vm.confirmReuse = false },
+        title = { Text("沿用原登录凭据？") },
+        text = { Text("登录目标已更改。下次连接将使用原凭据登录 ${vm.hostname.trim()}（端口 ${vm.port.trim()}，用户 ${vm.username.trim()}）。") },
+        confirmButton = { TextButton(onClick = { vm.save(reuseApproved = true) }) { Text("沿用并保存") } },
+        dismissButton = { TextButton(onClick = { vm.confirmReuse = false }) { Text("返回检查") } },
+    )
+    if (discard) AlertDialog(
+        onDismissRequest = { discard = false },
+        title = { Text("放弃未保存的更改？") },
+        text = { Text("返回后，本次填写的内容将会丢失。") },
+        confirmButton = { TextButton(onClick = { discard = false; nav.popBackStack() }) {
+            Text("放弃更改", color = MaterialTheme.colorScheme.error)
+        } },
+        dismissButton = { TextButton(onClick = { discard = false }) { Text("继续编辑") } },
+    )
+}
+
+@Composable
+private fun SectionTitle(title: String) {
+    Text(title, Modifier.semantics { heading() }, color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.titleMedium)
+}
+
+@Composable
+private fun HostInput(
+    label: String,
+    value: String,
+    update: (String) -> Unit,
+    enabled: Boolean,
+    target: FocusRequester? = null,
+    message: String? = null,
+    hint: String? = null,
+    keyboard: KeyboardType = KeyboardType.Text,
+    multiline: Boolean = false,
+    onDone: (() -> Unit)? = null,
+) {
+    val secret = keyboard == KeyboardType.Password
+    var reveal by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = update,
+        enabled = enabled,
+        label = { Text(label) },
+        placeholder = hint?.let { { Text(it) } },
+        isError = message != null,
+        supportingText = message?.let { { Text(it) } },
+        singleLine = !multiline,
+        minLines = if (multiline) 4 else 1,
+        maxLines = if (multiline) 8 else 1,
+        shape = MaterialTheme.shapes.medium,
+        visualTransformation = if (secret && !reveal) PasswordVisualTransformation() else VisualTransformation.None,
+        trailingIcon = if (secret) {
+            {
+                IconButton(onClick = { reveal = !reveal }, enabled = enabled) {
+                    Icon(if (reveal) EdgeIcons.Hidden else EdgeIcons.Visible,
+                        if (reveal) "隐藏$label" else "显示$label")
+                }
+            }
+        } else null,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = keyboard,
+            autoCorrectEnabled = false,
+            imeAction = when {
+                onDone != null -> ImeAction.Done
+                multiline -> ImeAction.Default
+                else -> ImeAction.Next
+            },
+        ),
+        keyboardActions = KeyboardActions(onDone = { onDone?.invoke() }),
+        modifier = Modifier.fillMaxWidth()
+            .then(if (target == null) Modifier else Modifier.focusRequester(target))
+            .semantics { if (message != null) { error(message); liveRegion = LiveRegionMode.Polite } },
+    )
 }
