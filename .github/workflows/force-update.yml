@@ -61,9 +61,13 @@ jobs:
             exit 0
           fi
 
-          # lease 保证检测期间 main 若被人工更新则停止，不覆盖刚产生的新提交；下次定时任务会重新计算。
-          git push origin "${target_sha}:refs/heads/main" \
-            --force-with-lease="refs/heads/main:${current_sha}"
+          # A fork with local commits (including the Android subtree) must never be reset to upstream.
+          if ! git merge-base --is-ancestor "${current_sha}" "${target_sha}"; then
+            echo 'updated=false' >> "${GITHUB_OUTPUT}"
+            echo 'Upstream has diverged. Review and merge manually to preserve local work.' >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          git push origin "${target_sha}:refs/heads/main"
 
           echo "target_sha=${target_sha}" >> "${GITHUB_OUTPUT}"
           echo "updated=true" >> "${GITHUB_OUTPUT}"

@@ -24,6 +24,14 @@ export default defineConfig({
   },
   build: {
     outDir: '../dist',
+    rollupOptions: {
+      output: {
+        // Keep the terminal engine cacheable across dashboard-only releases.
+        manualChunks(id) {
+          if (id.includes('/node_modules/@xterm/')) return 'xterm';
+        },
+      },
+    },
     emptyOutDir: true,
     sourcemap: false,
     modulePreload: { polyfill: false },

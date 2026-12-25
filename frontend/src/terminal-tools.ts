@@ -131,6 +131,10 @@ export function createTerminalTools(options: TerminalToolsOptions): TerminalTool
   const sendCommand = (value: string) => {
     const payload = commandPayload(value);
     if (!connected || !payload) return;
+    if (/[\r\n\t]/.test(value) && !confirm(options.localize(
+      '命令中包含换行或制表符，确认发送并执行？',
+      'This command contains line breaks or tabs. Send and execute it?',
+    ))) return;
     resetModifiers();
     options.send(payload);
     options.focusTerminal();
@@ -174,7 +178,8 @@ export function createTerminalTools(options: TerminalToolsOptions): TerminalTool
     textarea.focus();
   });
   insertButton.addEventListener('click', () => {
-    const insertion = textarea.value.replace(/\r\n?/g, '\n').split('\n').filter(Boolean).join('; ');
+    const insertion = textarea.value.replace(/\r\n?/g, '\n').replace(/\t/g, ' ')
+      .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '').split('\n').filter(Boolean).join('; ');
     if (!connected || !insertion) return;
     resetModifiers();
     options.send(insertion);

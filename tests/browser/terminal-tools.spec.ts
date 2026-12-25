@@ -22,6 +22,11 @@ test('快捷工具栏与命令编辑器通过同一终端输入通道发送', as
 
   const editor = page.locator('#command-editor-input');
   await editor.fill('cd /opt/edgechat\nnpm ci\nnpm run build');
+  const beforeSend = inputCalls().length;
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await page.locator('#command-editor-send').click();
+  expect(inputCalls()).toHaveLength(beforeSend);
+  page.once('dialog', (dialog) => dialog.accept());
   await page.locator('#command-editor-send').click();
   expect(inputCalls().at(-1)?.data).toBe('cd /opt/edgechat\rnpm ci\rnpm run build\r');
 

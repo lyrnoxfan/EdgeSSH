@@ -231,7 +231,7 @@ test('Actions asks for email, keeps Token private and uses the shared deploy ent
   assert.equal(workflow.includes('wrangler d1 migrations apply'), false);
 });
 
-test('Force Update selects a marked official commit and deploys the same SHA directly', async () => {
+test('upstream update is fast-forward only and deploys the exact marked SHA', async () => {
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
   const update = await readFile(new URL('../.github/workflows/force-update.yml', import.meta.url), 'utf8');
 
@@ -243,7 +243,11 @@ test('Force Update selects a marked official commit and deploys the same SHA dir
   assert.ok(update.includes('fetch-depth: 0'));
   assert.ok(update.includes("trailers:key=EdgeSSH-Auto-Update,valueonly,unfold"));
   assert.ok(update.includes('--not "${current_sha}"'));
-  assert.ok(update.includes('--force-with-lease="refs/heads/main:${current_sha}"'));
+  const guard = update.indexOf('if ! git merge-base --is-ancestor "${current_sha}" "${target_sha}"; then');
+  const push = update.indexOf('git push origin "${target_sha}:refs/heads/main"');
+  assert.ok(guard >= 0 && push > guard);
+  assert.match(update.slice(guard, push), /updated=false[\s\S]*exit 0/);
+  assert.equal(update.includes('--force'), false);
   assert.ok(update.includes('uses: ./.github/workflows/deploy.yml'));
   assert.ok(update.includes('deployment_ref: ${{ needs.update.outputs.target_sha }}'));
   assert.equal(update.includes('npm run deploy'), false);

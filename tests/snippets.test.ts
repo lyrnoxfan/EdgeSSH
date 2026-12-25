@@ -6,6 +6,7 @@ import type { Env } from '../src/types.ts';
 import { snippetsRoute, validateSnippet } from '../src/accounts/snippets.ts';
 import { DEFAULT_SNIPPETS, type Snippet } from '../src/accounts/snippet-data.ts';
 import { decryptHost } from '../src/accounts/crypto.ts';
+import { filterSnippets, snippetCopyName } from '../frontend/src/snippet-utils.ts';
 
 // 使用真实 SQLite 执行迁移和参数化 SQL，而不是用字符串匹配模拟数据库行为。
 function fixture() {
@@ -48,6 +49,29 @@ test('内置命令不超过十条，名称唯一且全部通过校验', () => {
   assert.equal(DEFAULT_SNIPPETS.length, 10);
   assert.equal(new Set(DEFAULT_SNIPPETS.map((item) => item.name)).size, 10);
   for (const item of DEFAULT_SNIPPETS) assert.deepEqual(validateSnippet(item as unknown as Record<string, unknown>), item);
+});
+
+test('片段搜索支持跨名称、命令和多行的多个关键词，保留原始内容与顺序', () => {
+  const items = [
+    { name: '部署 A', command: '  echo Ready\n\tPWD  \n' },
+    { name: '部署 B', command: 'echo Ready' },
+    { name: '本地', command: 'pwd' },
+  ];
+  assert.deepEqual(filterSnippets(items, '   '), items);
+  assert.deepEqual(filterSnippets(items, '  pwd  部署\tREADY '), [items[0]]);
+  assert.deepEqual(filterSnippets(items, 'PwD'), [items[0], items[2]]);
+  assert.deepEqual(filterSnippets(items, '部署 .*'), []);
+  assert.equal(items[0].command, '  echo Ready\n\tPWD  \n');
+});
+
+test('片段副本名称避开重名和 UTF-16 截断，并符合服务端长度限制', () => {
+  const original = { name: '📁'.repeat(40), command: '  pwd\n' };
+  const first = { ...original, name: snippetCopyName(original.name, [original], '副本') };
+  assert.equal(first.name, '📁'.repeat(38) + ' 副本');
+  const next = snippetCopyName(original.name, [original, first], '副本');
+  assert.equal(next, '📁'.repeat(37) + ' 副本 2');
+  assert.deepEqual(validateSnippet({ ...original, name: next }), { name: next, command: original.command });
+  assert.equal(snippetCopyName('Disk', [], 'Copy'), 'Disk Copy');
 });
 
 test('校验保留多行脚本语义，拒绝空白、超长与终端控制字符', () => {

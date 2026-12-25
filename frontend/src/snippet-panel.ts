@@ -1,29 +1,31 @@
 import { SnippetList } from './snippet-list';
 import { SnippetEditor } from './snippet-editor';
 import { SnippetStore, type Snippet } from './snippet-store';
+import { snippetText as t } from './snippet-utils';
 
 export class SnippetPanel {
   readonly root = document.createElement('aside');
   private readonly body: HTMLElement;
   private readonly toggle: HTMLButtonElement;
+  private readonly list: SnippetList;
   private position?: { x: number; y: number };
 
   constructor(private readonly container: HTMLElement, store: SnippetStore, editor: SnippetEditor, use: (snippet: Snippet) => void, openLibrary: () => void) {
     this.root.id = 'snippet-panel';
     this.root.className = 'snippet-panel snippet-surface';
-    this.root.setAttribute('aria-label', '代码片段浮窗');
     this.root.innerHTML = `<header class="snippet-panel-heading">
-      <button class="snippet-drag" type="button" aria-label="移动代码片段窗口" title="拖动移动，也可用方向键移动、Home 键复位">
-        <span class="snippet-symbol" aria-hidden="true">{ }</span><strong>代码片段</strong><span class="snippet-grip" aria-hidden="true">⠿</span>
-      </button><button class="snippet-manage" type="button" aria-label="管理代码片段" title="管理代码片段">↗</button>
+      <button class="snippet-drag" type="button">
+        <span class="snippet-symbol" aria-hidden="true">{ }</span><strong></strong><span class="snippet-grip" aria-hidden="true">⠿</span>
+      </button><button class="snippet-manage" type="button">↗</button>
       <button class="snippet-collapse" type="button" aria-controls="snippet-panel-body"></button>
-    </header><div id="snippet-panel-body"><p class="snippet-panel-hint">常用命令，一次保存，随时取用。</p></div>`;
+    </header><div id="snippet-panel-body"><p class="snippet-panel-hint"></p></div>`;
     this.body = this.root.querySelector('#snippet-panel-body')!;
     this.toggle = this.root.querySelector('.snippet-collapse')!;
-    this.body.append(new SnippetList(store, editor, { compact: true, use: (snippet) => {
+    this.list = new SnippetList(store, editor, { compact: true, use: (snippet) => {
       use(snippet);
       if (matchMedia('(max-width: 700px)').matches) this.setCollapsed(true);
-    } }).root);
+    } });
+    this.body.append(this.list.root);
     container.append(this.root);
     this.toggle.addEventListener('click', () => this.setCollapsed(!this.body.hidden));
     this.root.querySelector('.snippet-manage')!.addEventListener('click', openLibrary);
@@ -34,13 +36,31 @@ export class SnippetPanel {
     observer.observe(container); observer.observe(this.root);
   }
 
+  refreshLanguage(): void {
+    this.root.setAttribute('aria-label', t('代码片段浮窗', 'Snippet panel'));
+    const drag = this.root.querySelector<HTMLButtonElement>('.snippet-drag')!;
+    drag.setAttribute('aria-label', t('移动代码片段窗口', 'Move snippet panel'));
+    drag.title = t('拖动移动，也可用方向键移动、Home 键复位', 'Drag or use the arrow keys to move. Press Home to reset.');
+    drag.querySelector('strong')!.textContent = t('代码片段', 'Snippets');
+    const manage = this.root.querySelector<HTMLButtonElement>('.snippet-manage')!;
+    manage.title = t('管理代码片段', 'Manage snippets');
+    manage.setAttribute('aria-label', manage.title);
+    this.body.querySelector('.snippet-panel-hint')!.textContent = t('仅填入命令草稿，请检查后再发送。', 'Fills a draft only. Review before sending.');
+    this.updateToggleLabel();
+    this.list.refreshLanguage();
+  }
+
+  private updateToggleLabel(): void {
+    this.toggle.title = this.body.hidden ? t('展开代码片段', 'Expand snippets') : t('收起代码片段', 'Collapse snippets');
+    this.toggle.setAttribute('aria-label', this.toggle.title);
+  }
+
   private setCollapsed(collapsed: boolean): void {
     this.body.hidden = collapsed;
     this.root.classList.toggle('is-collapsed', collapsed);
     this.toggle.textContent = collapsed ? '＋' : '−';
     this.toggle.setAttribute('aria-expanded', String(!collapsed));
-    this.toggle.setAttribute('aria-label', collapsed ? '展开代码片段' : '收起代码片段');
-    this.toggle.title = collapsed ? '展开代码片段' : '收起代码片段';
+    this.updateToggleLabel();
     this.constrain();
   }
 

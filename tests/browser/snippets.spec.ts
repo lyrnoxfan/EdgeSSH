@@ -50,6 +50,70 @@ test('主页片段库支持十条默认命令、搜索、新建、多行编辑�
   await page.screenshot({ path: testInfo.outputPath('snippet-library.png'), fullPage: true });
 });
 
+test('多词搜索与清空；创建副本仅在保存时新增，保留缩进、空行且不改原片段', async ({ page }) => {
+  const files = await fixture(page);
+  await page.locator('#rail-snippets').click();
+  const library = page.locator('#snippets-page');
+  const search = library.getByRole('searchbox');
+  await search.fill('  DF  磁盘 ');
+  await expect(library.locator('.snippet-card')).toHaveCount(1);
+  await expect(library.getByRole('status')).toContainText('1 / 10');
+  await search.fill('DF 内存');
+  await library.getByRole('button', { name: '清空搜索' }).click();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('');
+  const duplicate = library.getByRole('button', { name: '创建副本 查看磁盘空间', exact: true });
+  await duplicate.click();
+  const dialog = page.getByRole('dialog', { name: '创建副本' });
+  await expect(dialog.getByLabel('名称')).toHaveValue('查看磁盘空间 副本');
+  await expect(dialog.getByLabel('命令', { exact: true })).toHaveValue('df -h');
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await expect(library.locator('.snippet-card')).toHaveCount(10);
+  await duplicate.click();
+  const save = dialog.getByRole('button', { name: '保存片段' });
+  const command = dialog.getByLabel('命令', { exact: true });
+  await command.fill(' \t\n ');
+  await expect(save).toBeDisabled();
+  const script = '  echo first\n\n\tpwd  \n';
+  await command.fill(script);
+  await dialog.getByLabel('名称').fill('    ');
+  await expect(save).toBeDisabled();
+  await dialog.getByLabel('名称').fill('  新部署  ');
+  await save.click();
+  await expect(library.locator('.snippet-card')).toHaveCount(11);
+  await expect(library.locator('.snippet-card').filter({ hasText: '查看磁盘空间' }).locator('pre')).toHaveText('df -h');
+  await library.getByRole('button', { name: '创建副本 新部署', exact: true }).click();
+  await expect(command).toHaveValue(script);
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await page.getByRole('button', { name: '打开 SSH 终端 ↗', exact: true }).click();
+  const panel = page.locator('#snippet-panel');
+  const expand = panel.getByRole('button', { name: '展开代码片段' });
+  if (await expand.count()) await expand.click();
+  await panel.getByRole('searchbox').fill('PWNONE');
+  await panel.getByRole('searchbox').press('Escape');
+  await expect(panel.getByRole('searchbox')).toHaveValue('');
+  await panel.getByRole('searchbox').fill('pwd 部署 first');
+  await panel.getByRole('button', { name: '使用 新部署', exact: true }).click();
+  await expect(page.locator('#command-editor-input')).toHaveValue(script);
+  expect(files.calls.filter((call) => call.type === 'input')).toHaveLength(0);
+});
+
+test('切换语言同时更新片段库、浮窗和副本编辑，保留搜索条件及命令原文', async ({ page }) => {
+  await fixture(page);
+  await page.locator('#rail-snippets').click();
+  const library = page.locator('#snippets-page');
+  await library.getByRole('searchbox').fill('磁盘');
+  await page.locator('#language-toggle').dispatchEvent('click');
+  await expect(library.getByRole('searchbox', { name: 'Search snippets' })).toHaveValue('磁盘');
+  await library.getByRole('button', { name: 'Duplicate 查看磁盘空间' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Duplicate snippet' });
+  await expect(dialog.getByLabel('Name')).toHaveValue('查看磁盘空间 Copy');
+  await expect(dialog.getByLabel('Command', { exact: true })).toHaveValue('df -h');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await library.getByRole('button', { name: 'Open SSH terminal ↗' }).click();
+  await expect(page.locator('#snippet-panel')).toHaveAttribute('aria-label', 'Snippet panel');
+});
+
 test('终端浮窗折叠、拖动与键盘复位；填入草稿而不执行，编辑与管理页同步', async ({ page }, testInfo) => {
   const files = await fixture(page);
   await connectFiles(page);

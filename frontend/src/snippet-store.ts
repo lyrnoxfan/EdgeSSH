@@ -1,4 +1,5 @@
 import { api } from './cloud-api';
+import { snippetText } from './snippet-utils';
 import type { Snippet, SnippetInput } from '../../src/accounts/snippet-data';
 
 export type { Snippet, SnippetInput };
@@ -36,7 +37,7 @@ export class SnippetStore extends EventTarget {
         if (generation !== this.generation) return;
         this.items = snippets; this.loaded = true;
       } catch (error) {
-        if (generation === this.generation) this.error = error instanceof Error ? error.message : '片段加载失败，请重试。';
+        if (generation === this.generation) this.error = error instanceof Error ? error.message : snippetText('片段加载失败，请重试。', 'Could not load snippets. Please try again.');
       } finally {
         if (generation === this.generation) {
           this.loading = false; this.pending = undefined; this.notify();
@@ -47,8 +48,9 @@ export class SnippetStore extends EventTarget {
   }
 
   async save(input: SnippetInput, id?: string): Promise<void> {
-    await this.pending;
     const generation = this.generation;
+    await this.pending;
+    if (generation !== this.generation) return;
     const { snippet } = await api<{ snippet: Snippet }>(id ? `/api/snippets/${id}` : '/api/snippets', id ? 'PUT' : 'POST', input);
     if (generation !== this.generation) return;
     this.items = [snippet, ...this.items.filter((item) => item.id !== snippet.id)];
@@ -56,8 +58,9 @@ export class SnippetStore extends EventTarget {
   }
 
   async remove(id: string): Promise<void> {
-    await this.pending;
     const generation = this.generation;
+    await this.pending;
+    if (generation !== this.generation) return;
     await api(`/api/snippets/${id}`, 'DELETE');
     if (generation !== this.generation) return;
     this.items = this.items.filter((item) => item.id !== id);

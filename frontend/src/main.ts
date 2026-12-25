@@ -316,6 +316,8 @@ const ui = {
   hostKeyExpectedFingerprint: element<HTMLElement>('host-key-expected-fingerprint'),
   hostKeyFingerprint: element<HTMLElement>('host-key-fingerprint'),
   rememberHostKey: element<HTMLInputElement>('remember-host-key'),
+  verifyHostKey: element<HTMLInputElement>('verify-host-key'),
+  verifyHostKeyRow: element<HTMLElement>('verify-host-key-row'),
   rememberHostKeyLabel: element<HTMLElement>('remember-host-key-label'),
   rejectHostKey: element<HTMLButtonElement>('reject-host-key'),
   acceptHostKey: element<HTMLButtonElement>('accept-host-key'),
@@ -372,6 +374,7 @@ function applyLanguage(language: Language, persist = false): void {
   if (fileTree) fileTree.setLanguage();
   if (processManager) processManager.setLanguage();
   terminalTools?.refreshLanguage();
+  dashboard?.refreshLanguage();
 
   if (persist) {
     try { localStorage.setItem(LANGUAGE_STORAGE_KEY, language); } catch { /* Language still applies for this page. */ }
@@ -695,12 +698,12 @@ processManager = new ProcessManager({
 
 function terminalTheme(): Record<string, string> {
   return {
-    background: '#141e33',
-    foreground: '#dbe6f5',
-    cursor: '#7ce8c3',
-    cursorAccent: '#141e33',
-    selectionBackground: '#2e4a5e',
-    black: '#1a2740',
+    background: '#08110f',
+    foreground: '#dff7ef',
+    cursor: '#70ddc3',
+    cursorAccent: '#08110f',
+    selectionBackground: '#2a514b',
+    black: '#142a27',
     red: '#ff8b94',
     green: '#7ce8c3',
     yellow: '#f7cf7d',
@@ -1354,6 +1357,8 @@ function configureHostKeyDialog(hostKey: HostKeyPrompt): void {
       'The server presented a key that has not been pinned for this target. Verify it through a trusted channel before continuing.',
     );
   ui.hostKeyExpectedRow.hidden = !changed;
+  ui.verifyHostKeyRow.hidden = !changed;
+  ui.acceptHostKey.disabled = changed && !ui.verifyHostKey.checked;
   ui.hostKeyExpectedFingerprint.textContent = changed ? hostKey.expectedFingerprint : '--';
   ui.rememberHostKeyLabel.textContent = changed
     ? bilingual('替换并记住这个新指纹', 'Replace the saved fingerprint with this new one')
@@ -1439,6 +1444,7 @@ function handleServerMessage(message: ServerMessage): void {
     }
     pendingHostKey = { fingerprint, keyType, expectedFingerprint: expected, trust };
     awaitingHostKeyDecision = true;
+    ui.verifyHostKey.checked = false;
     configureHostKeyDialog(pendingHostKey);
     ui.hostKeyTarget.textContent = ui.sessionTitle.textContent ?? currentTargetKey;
     ui.hostKeyType.textContent = keyType;
@@ -2130,17 +2136,25 @@ ui.languageToggle.addEventListener('click', () => {
   setPanelOpen(panelOpen);
   if (connectionState === 'idle' && !currentTargetLabel) ui.sessionTitle.textContent = bilingual('无活动会话', 'No active session');
 });
+function applyTheme(theme: 'light' | 'dark'): void {
+  document.documentElement.dataset.theme = theme;
+  document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content = theme === 'dark' ? '#0c1615' : '#f3f8f6';
+}
 ui.themeToggle.addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-  document.documentElement.dataset.theme = next;
+  applyTheme(next);
   try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch { /* Theme still applies for this page. */ }
+});
+ui.verifyHostKey.addEventListener('change', () => {
+  ui.acceptHostKey.disabled = pendingHostKey?.trust === 'changed' && !ui.verifyHostKey.checked;
 });
 ui.hostKeyDialog.addEventListener('cancel', (cancelEvent) => {
   cancelEvent.preventDefault();
   ui.hostKeyDialog.close('reject');
 });
 ui.hostKeyDialog.addEventListener('close', () => {
-  sendHostKeyDecision(ui.hostKeyDialog.returnValue === 'accept');
+  const verified = pendingHostKey?.trust !== 'changed' || ui.verifyHostKey.checked;
+  sendHostKeyDecision(ui.hostKeyDialog.returnValue === 'accept' && verified);
 });
 // Bind the network interface selector once. Options are rebuilt by
 // syncNetworkSelectOptions() only when the interface list changes, so the
@@ -2153,6 +2167,17 @@ ui.resourceNetworkSelect.addEventListener('change', () => {
   updateNetworkIfaceLabel();
 });
 terminal.onData((data) => terminalTools?.handleTerminalData(data));
+// Intercept before xterm splits the paste into terminal input. Typing remains unaffected.
+ui.terminalElement.addEventListener('paste', (event) => {
+  const text = event.clipboardData?.getData('text/plain') ?? '';
+  if (/[\r\n\t]/.test(text) && !confirm(bilingual(
+    '粘贴内容含换行或制表符，可能立即执行命令或触发补全。继续粘贴？',
+    'Pasting line breaks or tabs can run commands or trigger completion. Continue?',
+  ))) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
 new ResizeObserver(() => fitTerminal(true)).observe(ui.terminalStage);
 // Mobile keyboards (notably iOS Safari) shrink the visual viewport without
 // resizing the layout viewport, so refit the terminal on visual changes too.
@@ -2177,7 +2202,8 @@ document.addEventListener('keydown', (keyEvent) => {
 
 let storedTheme: string | null = null;
 try { storedTheme = localStorage.getItem(THEME_STORAGE_KEY); } catch { /* Storage can be disabled. */ }
-if (storedTheme === 'light' || storedTheme === 'dark') document.documentElement.dataset.theme = storedTheme;
+applyTheme(storedTheme === 'light' || storedTheme === 'dark' ? storedTheme
+  : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 async function initialize(): Promise<void> {
   applyLanguage(currentLanguage);
   renderProfiles();

@@ -29,10 +29,24 @@ const icons = {
 };
 function icon(name: keyof typeof icons): string { return `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name]}</svg>`; }
 
+function endpoint(host: CloudHost): string {
+  const address = host.host.includes(':') && !host.host.startsWith('[') ? `[${host.host}]` : host.host;
+  return `${host.username}@${address}:${host.port}`;
+}
+
+function searchText(host: CloudHost): string {
+  const { location, system } = host;
+  return [host.name, endpoint(host), host.group, location?.ip, location?.city, location?.region,
+    location?.country, location?.countryCode, system?.name, system?.version, system?.architecture]
+    .join(' ').toLowerCase();
+}
+
 export class Dashboard {
   readonly root = document.createElement('section');
   private hosts: CloudHost[] = [];
-  private group = '';
+  private group: string | null = null;
+  private readonly index = new Map<CloudHost, string>();
+  private readonly counts = new Map<string, number>();
   private globe?: HostGlobe;
   private editing?: CloudHost;
   private busy = false;
@@ -49,7 +63,7 @@ export class Dashboard {
     this.root.innerHTML = `
       <header class="home-header">
         <a class="home-brand" href="/" aria-label="EdgeSSH 首页"><span class="brand-chevron">›_</span>Edge<span>SSH</span></a>
-        <label class="home-search">${icon('search')}<input id="host-search" type="search" placeholder="搜索主机、分组或 IP 地址" aria-label="搜索主机"><kbd>Ctrl K</kbd></label>
+        <label class="home-search">${icon('search')}<input id="host-search" type="search" placeholder="搜索名称、分组、用户或地址:端口" aria-label="搜索主机" autocomplete="off" spellcheck="false"><kbd>Ctrl K</kbd></label>
         <button class="home-button primary header-add" data-add>＋ 新建主机</button>
         <div class="home-account"><span class="account-avatar">A</span><span id="account-label">验证身份中</span><a id="account-action" href="/auth/login" title="管理员登录">登录</a></div>
       </header>
@@ -67,7 +81,7 @@ export class Dashboard {
           <div id="home-notice" class="home-notice" role="status" hidden></div>
           <div class="home-main-grid">
             <section class="hosts-pane" aria-labelledby="hosts-heading">
-              <div class="home-section-heading"><div><p class="home-eyebrow">YOUR INFRASTRUCTURE</p><h1 id="hosts-heading">我的主机</h1><p>安全保存，随处连接。</p></div><button class="home-button" data-add>＋ 添加主机</button></div>
+              <div class="home-section-heading"><div><p class="home-eyebrow">YOUR INFRASTRUCTURE</p><h1 id="hosts-heading">我的主机</h1><p>安全保存，随处连接。</p></div><a class="home-button android-download" href="https://github.com/lyrnoxfan/EdgeSSH/releases/latest" target="_blank" rel="noopener noreferrer">Android APK ↗</a></div>
               <div class="host-filters" id="host-filters" aria-label="按分组筛选"></div>
               <div id="host-list" class="host-list" aria-live="polite"><p class="home-empty">正在从云端加载主机…</p></div>
               <div class="host-list-footer"><span id="host-total">0 台主机</span><button class="home-text-button" id="refresh-hosts">刷新列表 ↻</button></div>
@@ -83,7 +97,7 @@ export class Dashboard {
             <div class="storage-note">${icon('shield')}<div><strong>凭据留在你的加密保险箱</strong><p>管理员认证 · D1 加密存储 · 密钥仅在 Worker</p></div><span class="storage-tag">AES-256-GCM</span></div>
             <button class="quick-card" id="bottom-quick">${icon('terminal')}<span><strong>临时连接</strong><small>打开完整 SSH 工作台</small></span><span>↗</span></button>
           </section>
-          <footer class="home-footer"><span>EdgeSSH / Private workspace</span><span>首次保存时查询公网 IP 位置，失败时仍可连接。</span><a href="https://mappojs.com/" target="_blank" rel="noopener noreferrer">地图数据与灵感来自 Mappo.js</a></footer>
+          <footer class="home-footer"><a href="https://github.com/lyrnoxfan/EdgeSSH" target="_blank" rel="noopener noreferrer">EdgeSSH · GitHub ↗</a><span>首次保存时查询公网 IP 位置，失败时仍可连接。</span><a href="https://mappojs.com/" target="_blank" rel="noopener noreferrer">地图数据与灵感来自 Mappo.js</a></footer>
         </main>
       </div>
       <dialog id="host-editor-dialog" class="host-dialog" aria-labelledby="host-dialog-title">
@@ -128,9 +142,9 @@ export class Dashboard {
     window.addEventListener('auth-required', () => this.signedOut());
     this.root.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((button) => button.addEventListener('click', () => this.openEditor()));
     this.root.querySelectorAll('.close-dialog').forEach((button) => button.addEventListener('click', () => this.closeEditor()));
-    this.dialog.addEventListener('cancel', (event) => { if (this.busy) event.preventDefault(); });
+    this.dialog.addEventListener('cancel', (event) => { event.preventDefault(); this.closeEditor(); });
     this.dialog.addEventListener('close', () => { this.form.reset(); this.editing = undefined; this.returnFocus?.focus(); });
-    this.get('#host-search').addEventListener('input', () => this.renderList());
+    this.get('#host-search').addEventListener('input', () => { if (this.authenticated) this.renderList(); });
     this.get('#refresh-hosts').addEventListener('click', () => void this.refresh());
     for (const id of ['#rail-overview', '#rail-hosts']) this.get(id).addEventListener('click', () => {
       if (!this.actions.files.confirmLeave()) return;
@@ -156,7 +170,9 @@ export class Dashboard {
     });
     document.addEventListener('keydown', (event) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && this.isHome && !this.dialog.open) {
-        event.preventDefault(); this.get<HTMLInputElement>('#host-search').focus();
+        event.preventDefault();
+        const search = this.get<HTMLInputElement>('#host-search');
+        search.focus(); search.select();
       }
     });
     const back = document.createElement('button');
@@ -182,6 +198,8 @@ export class Dashboard {
     return this.form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
   }
 
+  refreshLanguage(): void { this.actions.snippets.refreshLanguage(); }
+
   async start(): Promise<void> {
     try {
       const { account, provider } = await api<{ account: { username: string }; provider: string }>('/api/auth/me');
@@ -196,6 +214,16 @@ export class Dashboard {
       this.signedOut();
       this.notice(error instanceof Error ? error.message : '无法验证管理员身份。');
     }
+    const target = this.get('#host-globe');
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      void this.mountGlobe();
+    }, { rootMargin: '120px' });
+    observer.observe(target);
+  }
+
+  private async mountGlobe(): Promise<void> {
     try {
       const { HostGlobe } = await import('./globe');
       this.globe = new HostGlobe(this.get('#host-globe'), (host) => void this.connectHost(host));
@@ -208,11 +236,16 @@ export class Dashboard {
     this.hosts = hosts;
     this.actions.files.setHosts(hosts);
     this.forwarding.setHosts(hosts);
-    if (this.group && !hosts.some((host) => host.group === this.group)) this.group = '';
+    this.counts.clear();
+    this.index.clear();
+    for (const host of hosts) {
+      this.counts.set(host.group, (this.counts.get(host.group) ?? 0) + 1);
+      this.index.set(host, searchText(host));
+    }
+    if (this.group !== null && !this.counts.has(this.group)) this.group = null;
     this.renderFilters(); this.renderList();
     this.globe?.setHosts(hosts);
     this.get('#region-count').textContent = `${new Set(hosts.map((host) => host.location?.countryCode).filter(Boolean)).size} 个国家 / 地区`;
-    this.get('#host-total').textContent = `${hosts.length} 台主机 · ${hosts.filter((host) => !host.location).length} 台位置未知`;
   }
 
   async refresh(): Promise<void> {
@@ -313,32 +346,54 @@ export class Dashboard {
 
   private renderFilters(): void {
     const root = this.get('#host-filters'); root.replaceChildren();
-    for (const group of ['', ...new Set(this.hosts.map((host) => host.group))]) {
+    for (const group of [null, ...this.counts.keys()]) {
       const button = document.createElement('button'); button.type = 'button';
       button.className = this.group === group ? 'active' : '';
       button.setAttribute('aria-pressed', String(this.group === group));
-      button.textContent = `${group || '全部主机'}  ${group ? this.hosts.filter((host) => host.group === group).length : this.hosts.length}`;
-      button.addEventListener('click', () => { this.group = group; this.renderFilters(); this.renderList(); });
+      button.textContent = group === null ? `全部主机  ${this.hosts.length}` : `${group || '未分组'}  ${this.counts.get(group)}`;
+      button.addEventListener('click', () => {
+        this.group = this.group === group ? null : group;
+        this.renderFilters(); this.renderList();
+        this.get<HTMLButtonElement>('#host-filters .active').focus({ preventScroll: true });
+      });
       root.append(button);
     }
   }
 
   private renderList(): void {
-    const query = this.get<HTMLInputElement>('#host-search').value.trim().toLowerCase();
-    const hosts = this.hosts.filter((host) => (!this.group || host.group === this.group)
-      && [host.name, host.host, host.username, host.group, host.location?.city ?? ''].join(' ').toLowerCase().includes(query));
-    const list = this.get('#host-list'); list.replaceChildren();
-    if (!hosts.length) {
+    const terms = this.get<HTMLInputElement>('#host-search').value.toLowerCase().match(/\S+/g) ?? [];
+    const groups = new Map<string, CloudHost[]>();
+    let matches = 0;
+    for (const [host, text] of this.index) {
+      if (this.group !== null && host.group !== this.group) continue;
+      if (!terms.every((word) => text.includes(word))) continue;
+      const members = groups.get(host.group) ?? [];
+      members.push(host);
+      groups.set(host.group, members);
+      matches++;
+    }
+    this.get('#host-total').textContent = `显示 ${matches} / ${this.hosts.length} 台主机`;
+    const list = document.createDocumentFragment();
+    if (!matches) {
       const empty = document.createElement('div'); empty.className = 'home-empty';
       empty.innerHTML = `${icon('server')}<strong></strong><p></p>`;
       empty.querySelector('strong')!.textContent = this.hosts.length ? '没有匹配的主机' : '从你的第一台服务器开始';
       empty.querySelector('p')!.textContent = this.hosts.length ? '试试其他名称、分组或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
-      list.append(empty); return;
+      if (this.hosts.length) {
+        const reset = document.createElement('button');
+        reset.type = 'button'; reset.className = 'home-button'; reset.textContent = '清空搜索和筛选';
+        reset.addEventListener('click', () => {
+          const input = this.get<HTMLInputElement>('#host-search');
+          input.value = ''; this.group = null; this.renderFilters(); this.renderList(); input.focus();
+        });
+        empty.append(reset);
+      }
+      list.append(empty);
     }
-    for (const group of new Set(hosts.map((host) => host.group))) {
+    for (const [group, members] of groups) {
       const heading = document.createElement('h3'); heading.className = 'host-group-heading';
-      heading.textContent = `${group} · ${hosts.filter((host) => host.group === group).length}`; list.append(heading);
-      for (const host of hosts.filter((host) => host.group === group)) {
+      heading.textContent = `${group || '未分组'} · ${members.length}`; list.append(heading);
+      for (const host of members) {
         const row = document.createElement('article'); row.className = 'host-row';
         const symbol = document.createElement('span'); symbol.className = 'host-symbol';
         symbol.innerHTML = systemIcon(host.system, icon('server'));
@@ -350,7 +405,7 @@ export class Dashboard {
         symbol.setAttribute('aria-label', systemLabel);
         const copy = document.createElement('div'); copy.className = 'host-copy';
         const name = document.createElement('strong'); name.textContent = host.name;
-        const address = document.createElement('span'); address.textContent = `${host.username}@${host.host}:${host.port}`; address.title = address.textContent;
+        const address = document.createElement('span'); address.textContent = endpoint(host); address.title = address.textContent;
         copy.append(name, address);
         const location = document.createElement('span'); location.className = 'host-location';
         const locationText = document.createElement('span'); locationText.className = 'host-location-text';
@@ -383,6 +438,7 @@ export class Dashboard {
         row.append(symbol, copy, location, connect, edit, remove); list.append(row);
       }
     }
+    this.get('#host-list').replaceChildren(list);
   }
 
   private async refreshLocation(host: CloudHost, button: HTMLButtonElement): Promise<void> {
@@ -427,7 +483,17 @@ export class Dashboard {
     this.updateCredentialFields(); this.dialog.showModal(); this.field('name').focus();
   }
 
-  private closeEditor(): void { if (!this.busy) this.dialog.close(); }
+  private closeEditor(): void {
+    if (this.busy) return;
+    const dirty = Array.from(this.form.elements).some((control) => {
+      if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement || control instanceof HTMLSelectElement)) return false;
+      if (control.name === 'privateKey' || control.name === 'password') return Boolean(control.value);
+      const initial = this.editing ? String(this.editing[control.name as keyof CloudHost])
+        : control instanceof HTMLSelectElement ? control.options[0].value : control.defaultValue;
+      return control.value !== initial;
+    });
+    if (!dirty || confirm('放弃尚未保存的主机信息？')) this.dialog.close();
+  }
   private updateCredentialFields(): void {
     const key = this.field('authMethod').value === 'publickey';
     this.get('#cloud-password-field').hidden = key;
@@ -436,8 +502,6 @@ export class Dashboard {
 
   private async save(): Promise<void> {
     if (this.busy || !this.form.reportValidity()) return;
-    this.busy = true;
-    const button = this.get<HTMLButtonElement>('#save-cloud-host'); button.disabled = true; button.textContent = '加密保存中…';
     const value = (name: string) => this.field(name).value;
     const input: HostInput = {
       name: value('name'), group: value('group'), host: value('host').trim(), port: Number(value('port')),
@@ -446,6 +510,12 @@ export class Dashboard {
     };
     const credential = input.authMethod === 'password' ? 'password' : 'privateKey';
     if (value(credential) || !this.editing || this.editing.authMethod !== input.authMethod) input[credential] = value(credential);
+    const old = this.editing;
+    if (old && old.hasCredential && input[credential] === undefined &&
+        (old.host.toLowerCase() !== input.host.toLowerCase() || old.port !== input.port || old.username !== input.username) &&
+        !confirm(`登录目标已更改。确认沿用原凭据连接 ${input.username}@${input.host}（端口 ${input.port}）？`)) return;
+    this.busy = true;
+    const button = this.get<HTMLButtonElement>('#save-cloud-host'); button.disabled = true; button.textContent = '加密保存中…';
     try {
       await saveHost(input, this.editing?.id);
       this.dialog.close(); await this.refresh();

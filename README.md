@@ -2,9 +2,9 @@
 
 # EdgeSSH
 
-### 你的 SSH 工作台，跑在 Cloudflare 上。
+### 一个仓库，两种连接方式：Web 工作台与原生 Android 客户端
 
-**把主机、终端、文件、监控与远程访问，收进一个只属于你自己的 WebSSH 工作台。**
+**浏览器通过自托管的 Cloudflare Worker 连接，Android 客户端在设备上直连。**
 
 Cloudflare-native · Self-hosted · Single-admin · Open source
 
@@ -17,7 +17,8 @@ Cloudflare-native · Self-hosted · Single-admin · Open source
 
 <br />
 
-**[快速部署](https://edgessh-docs.pages.dev/)** ·
+**[下载 Android 正式版](https://github.com/lyrnoxfan/EdgeSSH/releases/latest)** ·
+[Web 快速部署](https://edgessh-docs.pages.dev/) ·
 [功能特性](#功能特性) ·
 [安全设计](#安全设计) ·
 [本地开发](#本地开发) ·
@@ -25,7 +26,7 @@ Cloudflare-native · Self-hosted · Single-admin · Open source
 
 <br />
 
-![EdgeSSH 全球主机总览](docs/images/showcase/01-dashboard.png)
+![EdgeSSH 1.1 全球主机总览](docs/images/showcase/dashboard-1.1.png)
 
 <sub>全部演示数据使用文档保留地址与虚构信息，不对应任何真实服务器。</sub>
 
@@ -36,6 +37,19 @@ Cloudflare-native · Self-hosted · Single-admin · Open source
 </div>
 
 ---
+
+## 选择客户端
+
+| | Web 工作台 | Android 原生客户端 |
+|---|---|---|
+| 入口 | 仓库根目录，部署到 Cloudflare | [android/](android/) · [正式签名 APK](https://github.com/lyrnoxfan/EdgeSSH/releases/latest) |
+| 连接 | 浏览器 → 自托管 Worker → 主机 | 手机 → 主机，Android 8.0+ |
+| 存储 | 管理员认证，云端加密存储 | 本机 Keystore 保护的加密存储 |
+| 使用体验 | 主机分组、终端、文件、命令片段、监控和地球总览 | 主机分组、终端、文件、命令片段和触屏快捷键 |
+
+两端共用深青与薄荷色视觉风格，支持按用户名、地址和端口查找主机，密钥变化时需要额外核对指纹。**合并的是代码与版本管理，不会自动上传手机凭据或将云端凭据下载到手机。**
+
+Android 安装、验签和开发说明见 [Android 发布指南](docs/android-release.md)。本仓库只在 Web 相关内容变动时触发原有 Web 部署；Android 的独立工作流执行测试与 Release 构建。上游更新只允许快进，遇到分叉保留本仓库修改。
 
 ## 为什么是 EdgeSSH？
 

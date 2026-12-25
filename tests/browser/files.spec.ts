@@ -236,6 +236,8 @@ test('文件页仍需指纹确认', async ({ page }) => {
   await expect(page.locator('#host-key-dialog')).toBeVisible();
   await expect(page.locator('#file-upload')).toBeDisabled();
   expect(fixture.sftpSockets).toHaveLength(0);
+  await expect(page.locator('#accept-host-key')).toBeDisabled();
+  await page.locator('#verify-host-key').check();
   await page.locator('#accept-host-key').click();
   await expect(page.locator('#file-upload')).toBeEnabled();
 });

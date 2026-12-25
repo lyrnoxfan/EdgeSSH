@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <script type="module" src="/src/language-bootstrap.ts"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#f1f5fb" />
+    <meta name="theme-color" content="#f3f8f6" />
     <meta
       name="description"
       content="安全的 Cloudflare Workers 原生 WebSSH 终端"
@@ -58,7 +58,7 @@
           </button>
           <a
             class="icon-button"
-            href="https://github.com/cmliu/CF-Workers-WebSSH"
+            href="https://github.com/lyrnoxfan/EdgeSSH"
             target="_blank"
             rel="noopener noreferrer"
             aria-label="打开源代码仓库"
@@ -572,6 +572,10 @@
             <div id="host-key-expected-row" hidden><dt data-i18n-zh="之前的指纹" data-i18n-en="Previous fingerprint">之前的指纹</dt><dd id="host-key-expected-fingerprint">--</dd></div>
             <div><dt data-i18n-zh="SHA-256 指纹" data-i18n-en="SHA-256 fingerprint">SHA-256 指纹</dt><dd id="host-key-fingerprint">--</dd></div>
           </dl>
+          <label class="trust-check" id="verify-host-key-row" hidden>
+            <input id="verify-host-key" type="checkbox" />
+            <span data-i18n-zh="已通过独立渠道核对新指纹" data-i18n-en="I independently verified the new fingerprint">已通过独立渠道核对新指纹</span>
+          </label>
           <label class="trust-check">
             <input id="remember-host-key" type="checkbox" checked />
             <span id="remember-host-key-label">下次记住并验证此指纹</span>
